@@ -6,7 +6,9 @@ description: >
   communication, device idle time, optimizer execution, accelerator core
   categories, and link bandwidth. Use for performance profiling, bottleneck
   localization, or a performance breakdown report. The perf-playbook skill
-  uses the resulting evidence to select optimization techniques.
+  uses the resulting evidence to select optimization techniques. Model
+  training-performance work must pass the hf-model-integration S4 intake gate
+  first.
 ---
 
 # Profiling
@@ -15,6 +17,15 @@ Collect a trace and parse its output files to identify where training time is
 spent. The breakdown is **rule-based and reproducible**: the same trace must
 produce the same result. Use `perf-playbook` to turn the evidence into an
 optimization experiment.
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 **This file is the index.** Load the output-file guide and breakdown rules
 when their details are needed.

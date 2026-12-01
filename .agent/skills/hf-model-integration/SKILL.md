@@ -6,6 +6,8 @@ description: >
   construction, module replacement, TP/CP/EP adaptation, checkpoint conversion,
   runtime inputs, recipes, examples, and focused tests. Use for implementation and
   functional bring-up; use hf-model-precision-validation for numerical acceptance.
+  Also the mandatory intake for model training-performance work: performance
+  optimization is S4 and requires verified S0-S3 evidence.
 ---
 
 # HF and Custom Model Integration
@@ -41,6 +43,25 @@ without its architecture being representable by the installed HF model class.
 8. Read [references/cleanroom-protocol.md](references/cleanroom-protocol.md)
    when auditing workflow reproducibility with a memory-free agent, or when
    running the asset-vs-memory ablation of a longitudinal evaluation.
+
+## Model performance intake
+
+Any model training-performance task (throughput, MFU, step time, OOM, parallel
+layout, CP/EP/PP, fusion, precision, optimizer, or data-pipeline tuning) enters
+through this stage machine before a performance skill runs. Create a run
+directory and manifest once, then let the gate resume from persisted evidence:
+
+```bash
+python .agent/skills/hf-model-integration/scripts/intake_gate.py init \
+  --run-dir /path/to/run --model-id <opaque-id> --objective "training throughput"
+python .agent/skills/hf-model-integration/scripts/intake_gate.py check \
+  --run-dir /path/to/run --stage S4
+```
+
+The check exits zero only when every prerequisite artifact exists with
+`status: PASS`; otherwise it reports the first missing stage and returns two.
+Initialize S4 from verified S0-S3 evidence instead of rerunning those stages.
+S6 remains optional unless the task requires formal verification.
 
 ## Bring-up stage machine
 

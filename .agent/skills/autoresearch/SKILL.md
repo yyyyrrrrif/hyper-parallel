@@ -8,7 +8,8 @@ description: >
   autoresearch/算子调优迭代, or any "measure a pending edit against the best
   recorded result and keep it only if it wins and the gate passes" workflow.
   The agent owns the creative half (pick an idea, make the edit); this skill
-  owns the deterministic half.
+  owns the deterministic half. Model training-performance runs must pass the
+  hf-model-integration S4 intake gate first; kernel-only experiments are exempt.
 ---
 
 # Autoresearch
@@ -18,6 +19,15 @@ experiment: edit the single declared target file, benchmark it, pass the
 correctness gate, record the outcome, and keep / discard / crash. Runs until
 the agent stops. Design follows torchtitan's `graph_trainer/autoresearch`,
 promoting its deterministic protocol from prose into code.
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 **This file is the index + hard rules.** The per-run operating manual is
 scaffolded into each run directory as `manual.md` (fill its `[SETUP]`).

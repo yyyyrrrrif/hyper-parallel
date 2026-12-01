@@ -4,12 +4,23 @@ description: >
   End-to-end MoE training optimization: diagnose load imbalance,
   All-to-All overhead, stragglers; validate correctness; iteratively
   refine EP/TP/capacity/routing strategies. Orchestrates moe-profiler,
-  parallel-strategy-analyzer, and strategy-validator in a closed loop.
+  parallel-strategy-analyzer, and strategy-validator in a closed loop. For
+  model training-performance work, pass the hf-model-integration S4 intake
+  gate first.
 ---
 
 # MoE Optimizer
 
 **Orchestration-only skill** — Combines other skills to optimize MoE training. Does not perform analysis itself.
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 ## When to use
 

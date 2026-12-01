@@ -4,6 +4,8 @@ description: >
   Validate and optimize parallel training strategies through iterative benchmark runs.
   Generates candidate configurations, executes distributed training, extracts metrics,
   and identifies optimal parallelism settings. Can work standalone or with PSA.
+  For model training-performance work, pass the hf-model-integration S4 intake
+  gate first.
 ---
 
 # Strategy Validator
@@ -11,6 +13,15 @@ description: >
 **Iterative strategy optimization through empirical validation.**
 Automatically generates and tests multiple parallelism candidates, identifies bottlenecks,
 and converges to optimal configuration.
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 ## When to use
 

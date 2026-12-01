@@ -17,6 +17,20 @@ Primary target hardware: **Ascend NPU and Nvidia GPU**. Primary framework: **PyT
 
 ---
 
+## Model Performance Entry
+
+- Any model training-performance task (throughput, MFU, step time, OOM, parallel
+  layout, CP/EP/PP, fusion, precision, optimizer, or data-pipeline tuning) starts
+  at the [model bring-up stage machine](.agent/skills/hf-model-integration/SKILL.md).
+  Do not select a performance skill directly without that intake.
+- Run the gate before performance work:
+  `python .agent/skills/hf-model-integration/scripts/intake_gate.py check --run-dir <run-dir> --stage S4`.
+  A non-zero exit blocks S4; continue at the reported first missing S0-S3 stage.
+- The gate resumes from persisted evidence, so verified S0-S3 artifacts allow S4
+  without rerunning them. S6 remains optional unless formal verification is required.
+
+---
+
 ## Dev Commands
 
 ```bash
@@ -146,7 +160,7 @@ Configured in `.agent/settings.json` (Claude Code–style `PostToolUse` matchers
 | **parallel-strategy-analyzer** | DP/FSDP/TP/PP/EP/CP strategy + cost estimate | `/parallel-strategy-analyzer` |
 | **sapp-parallel-strategy** | Layout for a job on Ascend dies, every valid layout priced by ND: the pick, the next two, why | `$sapp-parallel-strategy` (Codex), `/sapp-parallel-strategy` |
 | **add-unit-test** | How-to for `tests/ut` (procedures) | when adding UT / coverage |
-| **hf-model-integration** | Integrate HF-native or HF-component custom models through model-owned adapters | model onboarding / functional bring-up |
+| **hf-model-integration** | Integrate HF-native or HF-component custom models; mandatory S0-S3 intake for model-performance work | model onboarding / performance intake |
 | **hf-model-precision-validation** | Validate module parity and distributed numerical self-consistency | model numerical acceptance / diagnosis |
 
 ### Commands

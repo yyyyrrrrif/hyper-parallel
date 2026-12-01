@@ -5,6 +5,12 @@ This catalog describes the agent workflows, standalone tooling, examples, and
 tests in this directory. Model bring-up and performance experiments use the
 training interfaces available in the selected checkout.
 
+Model training-performance work has one entry: the
+[hf-model-integration stage machine](skills/hf-model-integration/SKILL.md).
+Run `python .agent/skills/hf-model-integration/scripts/intake_gate.py check
+--run-dir <run-dir> --stage S4` before using any performance skill; a blocked
+result resumes at the reported S0-S3 stage.
+
 ### Skills
 
 | Skill | Entry point |

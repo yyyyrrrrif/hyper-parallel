@@ -4,7 +4,9 @@ description: >
   Coordinate parallel-strategy analysis and measured validation in a bounded
   search. Use for selecting a parallel layout for a new model or hardware
   configuration, comparing candidate layouts, or refining a measured baseline.
-  Returns the best eligible measured candidate within the search budget.
+  Returns the best eligible measured candidate within the search budget. For
+  model training-performance work, pass the hf-model-integration S4 intake
+  gate first.
 ---
 
 # Strategy Optimizer
@@ -16,6 +18,15 @@ within the configured rounds; the search does not prove a global optimum.
 Use [parallel-strategy-analyzer](../parallel-strategy-analyzer/SKILL.md) for
 analysis alone, or [strategy-validator](../strategy-validator/SKILL.md) to
 measure an existing candidate set.
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 ## Responsibilities and scope
 

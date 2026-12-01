@@ -10,6 +10,8 @@ description: >
   performance optimization after profiling has identified the bottleneck.
   This reference-and-template skill selects and records techniques; the
   `profiling` and `memory-analysis` skills produce the breakdown it reads.
+  For model training-performance work, pass the hf-model-integration S4
+  intake gate first.
 ---
 
 # Perf Playbook
@@ -19,6 +21,15 @@ and record the climb. This skill is **references + a report template**, not a
 collector: the `profiling` skill breaks performance down into compute /
 communication / free / optimizer, the `memory-analysis` skill breaks memory
 down, and this playbook maps those findings to techniques and records the summary.
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 **This file is the index.** The per-topic references load on demand.
 

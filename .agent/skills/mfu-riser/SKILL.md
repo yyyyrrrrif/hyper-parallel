@@ -5,7 +5,8 @@ description: >
   strategy priors, Ascend profiling, and verified end-to-end experiments. Use to
   reach a declared training MFU target through equivalent implementations,
   communication, memory, optimizer, or parallel-layout improvements and
-  authorized workload tuning.
+  authorized workload tuning. Model training-performance work enters through
+  hf-model-integration and must pass its S4 intake gate first.
 ---
 
 # MFU Riser
@@ -15,6 +16,15 @@ into falsifiable optimization proposals. Execute, measure, validate, and update 
 candidate within the user's MFU target and budget. **The Agent is the planner. The
 Python controller executes trials and records results; it contains no additional LLM
 and does not generate proposals.**
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 Use the [training RSI protocol](../perf-playbook/references/training-rsi.md) to freeze
 the objective, model semantics, routing, and acceptance criteria. Set

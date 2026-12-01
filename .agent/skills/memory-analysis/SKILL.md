@@ -9,7 +9,8 @@ description: >
   the peak at all. Use for 显存分析 / 显存拆解 / 显存峰值 / 显存碎片 /
   显存泄露 / OOM 定位 / memory breakdown. Rule-based, cross-checked against
   the allocator's own invariants, and reproducible; emits a visual HTML
-  report.
+  report. For training OOM or memory-performance optimization, pass the
+  hf-model-integration S4 intake gate first.
 ---
 
 # Memory Analysis
@@ -17,6 +18,15 @@ description: >
 Record allocation history, dump a snapshot at the moment that matters, and
 break device memory down into what is holding it and which line allocated it.
 **Rule-based and reproducible** — the same snapshot gives the same breakdown.
+
+## Model-performance intake gate
+
+For model training-performance work, run the S4 intake gate documented in
+[`hf-model-integration`](../hf-model-integration/SKILL.md#model-performance-intake).
+Do this before collecting evidence or changing a candidate. A blocked result
+means S4 is not allowed; stop and resume at the reported first missing S0-S3
+stage. Reuse artifacts already marked `PASS`. S5 acceptance follows S4, and S6
+remains optional unless formal verification is required.
 
 **This file is the index.** The snapshot guide and breakdown dimensions load
 on demand.
