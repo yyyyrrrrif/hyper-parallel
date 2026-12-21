@@ -35,11 +35,13 @@ from library.common.orchestrators.default import DefaultOrchestrator
 
 from agent import run_agent
 from config import EVALUATION_SEED
+from experience import ExperienceManager
 from log import Progress, attempt_number
 from prompts.adapter_protocol import AdapterHardware
+from prompts.checks import load_stage_experience
 from recipe import performance_recipe
 from task import OptimizationTask
-from util import json_object, passed, write_readable_json
+from util import json_object, passed
 
 from .runtime import VERIFIED, PerformanceRuntime
 
@@ -82,7 +84,7 @@ class Orchestrator(DefaultOrchestrator):
         except FileExistsError:
             print(f"请指定新的或空的实验目录：{task.output}", flush=True)
             return 1
-        write_readable_json(task.output / "experience.json", [])
+        ExperienceManager.initialize(task.output, task.inputs)
         # 准备阶段只负责模型适配和精度，性能目标留给后续搜索。
         context = task.context
         context.pop("target_mfu_percent")
@@ -98,6 +100,7 @@ class Orchestrator(DefaultOrchestrator):
                 with create_run(recipe, run_dir=task.output / "run",
                                 cancelled=lambda: preparation.remaining() == 0) as run:
                     progress.run_id = run.run_id
+                    ExperienceManager.bind_run_id(task.output, run.run_id)
                     return self._search(run, outcome)
         except (InterruptedError, TimeoutError, ValueError) as error:
             print(str(error), flush=True)
@@ -169,6 +172,13 @@ class Preparation:
         # 调研报告可包含额外证据，适配器请求只接收协议声明的字段。
         report = load_record(directory, "hardware.json")
         hardware = {item.name: report[item.name] for item in dataclasses.fields(AdapterHardware)}
+        ExperienceManager.update_context(
+            self.progress.output,
+            dict(environment=dict(
+                hardware=hardware, world_size=parallel["world_size"],
+                allocator_conf=parallel.get("allocator_conf", ""),
+            )),
+        )
         return dict(hardware=hardware,
                     allocator_conf=parallel.get("allocator_conf", ""), world_size=parallel["world_size"])
 
@@ -180,14 +190,28 @@ class Preparation:
         if remaining == 0:
             raise TimeoutError(f"Time budget exhausted during {name}")
         session_id = str(uuid4())
-        archive = output / "chat" / session_id
+        archive = output / "chat" / name / session_id
         with self.progress.stage(name, session_id=session_id) as result:
             exit_code, reason = run_agent(
                 output, prompt, archive=archive, role=name, user_prompt=self.user_prompt, timeout=remaining,
+                variables={"experience": load_stage_experience(output, name)},
             )
             if exit_code:
-                raise ValueError(reason)
-            result["artifact_dir"] = str(output / name)
+                result.update(status="failed", error=reason)
+            else:
+                result["artifact_dir"] = str(output / name)
+        try:
+            ExperienceManager(None, output).record_stage_memory(
+                name, session_id, dict(
+                    status="failed" if exit_code else "completed",
+                    started_at=result.get("started_at"), duration_s=result.get("duration_s"),
+                    evidence={"artifacts": str(output / name)},
+                ), user_prompt=self.user_prompt,
+            )
+        except Exception as error:
+            self.progress.write(name, "memory_unavailable", session_id=session_id, error=str(error))
+        if exit_code:
+            raise ValueError(reason)
 
 
 def load_record(directory: Path, name: str) -> dict:

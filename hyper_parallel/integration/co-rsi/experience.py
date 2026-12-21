@@ -17,9 +17,13 @@
 
 import hashlib
 import json
+import platform
 import re
+import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
+from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -27,7 +31,7 @@ from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
 from agent import run_agent
 from log import Progress, attempt_number, session_id
-from prompts.checks import EXPERIENCE_FIELDS, load_experience
+from prompts.checks import experience_history, load_experience
 from prompts.adapter_protocol import AdapterOutput
 from util import json_object, passed, require, write_readable_json
 
@@ -55,10 +59,120 @@ class ExperienceManager:
         """绑定实验顶层的经验文件及框架运行状态。"""
         self.runtime = runtime
         self.output = output
-        self.progress = Progress(output, runtime.run_id)
+        self.progress = Progress(output, getattr(runtime, "run_id", None))
         self.path = (output / "experience.json").resolve()
         if not self.path.exists():
-            write_readable_json(self.path, [])
+            write_readable_json(self.path, dict(
+                context=dict(environment="unknown", model="unknown", dataset="unknown"), memories=[]
+            ))
+
+    @staticmethod
+    def initialize(output: Path, task: dict) -> None:
+        """初始化文件级实验上下文。"""
+        packages = {}
+        for package in ("torch", "torch-npu", "transformers", "hyper-parallel", "corsi"):
+            try:
+                packages[package] = version(package)
+            except PackageNotFoundError:
+                packages[package] = "unknown"
+        model = dict(path=task.get("model_dir"), name=Path(task["model_dir"]).name)
+        model_config = Path(task["model_dir"]) / "config.json"
+        if model_config.is_file():
+            try:
+                config = json.loads(model_config.read_text(encoding="utf-8"))
+                model.update(model_type=config.get("model_type"), architectures=config.get("architectures"))
+            except (OSError, json.JSONDecodeError):
+                model["config"] = "unavailable"
+        context = dict(
+            environment=dict(platform=platform.platform(), python=sys.version, packages=packages),
+            model=model,
+            dataset="unknown: task input does not identify a dataset",
+        )
+        write_readable_json(output / "experience.json", dict(context=context, memories=[]))
+
+    @staticmethod
+    def bind_run_id(output: Path, run_id: str) -> None:
+        """在 Co-RSI 创建 Run 后补齐准备阶段记忆的运行 ID。"""
+        path = output / "experience.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        for memory in document.get("memories", []):
+            if memory.get("run_id") is None:
+                memory["run_id"] = run_id
+        write_readable_json(path, document)
+
+    @staticmethod
+    def update_context(output: Path, values: dict) -> None:
+        """补充阶段检查后才获得的实验上下文。"""
+        path = output / "experience.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        for key, value in values.items():
+            if isinstance(document["context"].get(key), dict) and isinstance(value, dict):
+                document["context"][key].update(value)
+            else:
+                document["context"][key] = value
+        write_readable_json(path, document)
+
+    def record_stage_memory(self, stage: str, session: str | None, fields: dict, *, user_prompt: str = "") -> None:
+        """从阶段证据提取一条记忆，追加失败不影响阶段结果。"""
+        started = time.monotonic()
+        original = json.loads(self.path.read_text(encoding="utf-8"))
+        document = self._document()
+        memories = document["memories"]
+        evaluation_id = fields.get("evaluation_id")
+        if any(item["stage"] == stage and item["session_id"] == session
+               and item.get("evaluation_id") == evaluation_id for item in memories):
+            return
+        chat_path = fields.get("chat")
+        if "chat" not in fields and session is not None:
+            chat_path = str(self.output / "chat" / stage / session)
+        record = dict(
+            stage=stage, run_id=getattr(self.runtime, "run_id", None), session_id=session,
+            status=fields.get("status", "completed"),
+            started_at=fields.get("started_at") or datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            duration_s=fields.get("duration_s"), attempt_id=fields.get("attempt_id"),
+            parent_id=fields.get("parent_id"), candidate_id=fields.get("candidate_id"),
+            evaluation_id=fields.get("evaluation_id"), result_summary=fields.get("result_summary"),
+            evidence={**fields.get("evidence", {}), "chat": chat_path},
+        )
+        archive_session = session or str(uuid4())
+        archive = self.output / "chat" / "experience" / archive_session
+        record["evidence"]["memory_extraction_chat"] = str(archive)
+        prompt = json.dumps(dict(experience_file=str(self.path), record=record), ensure_ascii=False, indent=2)
+        try:
+            exit_code, _ = run_agent(
+                self.output, prompt, archive=archive, role="performance_experience", user_prompt=user_prompt,
+                archive_outputs=False, variables={"experience": [item for item in memories if item["stage"] == stage]},
+            )
+            if exit_code:
+                raise ValueError(f"Stage memory extraction failed: {stage}/{session}")
+            updated = self._document()
+            if fields.get("duration_s") is None:
+                updated["memories"][-1]["duration_s"] = round(time.monotonic() - started, 3)
+                record["duration_s"] = updated["memories"][-1]["duration_s"]
+            require(updated["context"] == document["context"], "Stage memory extractor changed experiment context")
+            require(len(updated["memories"]) == len(memories) + 1, "Stage memory extractor must append one record")
+            require(updated["memories"][:-1] == memories, "Stage memory extractor changed existing history")
+            current = updated["memories"][-1]
+            require(all(current.get(key) == value for key, value in record.items()),
+                    "Stage memory extractor changed fixed stage metadata")
+            write_readable_json(self.path, updated)
+        except BaseException:
+            write_readable_json(self.path, original)
+            raise
+
+    def _document(self) -> dict:
+        """读取新格式文档，并在内存中兼容旧 attempt 数组。"""
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            migrated = dict(
+                context=dict(environment="unknown", model="unknown", dataset="unknown"),
+                memories=experience_history(json.dumps(raw).encode(), self.output),
+            )
+            write_readable_json(self.path, migrated)
+            return migrated
+        context = raw.get("context", {})
+        memories = experience_history(json.dumps(raw).encode(), self.output)
+        return dict(context=context, memories=memories)
 
     def record(self, event):
         """父版本 Val 直接复用，将其评测 ID 交给框架一起归档。"""
@@ -71,66 +185,29 @@ class ExperienceManager:
         attempt = event["attempt_id"]
         number = attempt_number(attempt)
         try:
-            history = load_experience(self.output)
-            existing = next((row for row in history
-                             if (row["run_id"], row["attempt_id"]) == (self.runtime.run_id, attempt)), None)
-            if existing is not None:
-                self.progress.write("experience", "reused", attempt=number,
-                                    session_id=existing["experience_session_id"])
+            existing = next((row for row in load_experience(self.output)
+                             if row["stage"] == "experience" and row["run_id"] == self.runtime.run_id
+                             and row["attempt_id"] == attempt), None)
+            if existing:
+                self.progress.write("experience", "reused", attempt=number, session_id=existing["session_id"])
                 return
-            reason = self.runtime.stop_reason()
-            if reason:
-                self.progress.write("experience", "skipped", attempt=number, reason=reason)
-                return
-
-            key = f"reflection:{attempt}"
-            previous = self.runtime.load_state(key)
-            session = previous["session_id"] if previous else str(uuid4())
-            with self.progress.stage("experience", attempt=number, session_id=session):
-                inputs = self.collect_inputs(event)
-                if not previous:
-                    self.runtime.save_state(key=key, value=dict(session_id=session))
-                self._append_experience(inputs, session, history, user_prompt)
+            inputs = self.collect_inputs(event)
+            session = str(uuid4())
+            self.record_stage_memory(
+                "experience", session, dict(
+                    status="completed", attempt_id=attempt, parent_id=inputs.parent_id,
+                    candidate_id=inputs.candidate_id, result_summary=inputs.reason,
+                    chat=str(self.output / "chat" / "experience" / session),
+                    evidence={"attempt": str(self.output / "run" / "experience" / f"{attempt}-input.json"),
+                              "diagnose_session_id": inputs.diagnose_session_id,
+                              "optimize_session_id": inputs.optimize_session_id,
+                              "evaluations": inputs.evaluations},
+                ), user_prompt=user_prompt,
+            )
+            self.progress.write("experience", "completed", attempt=number, session_id=session)
         except Exception as error:
             self.progress.write("experience", "unavailable", attempt=number, error=str(error))
             print(f"Experience unavailable for {attempt}: {error}", flush=True)
-
-    def _append_experience(self, inputs: ExperienceInput, session: str, history: list[dict], user_prompt: str) -> None:
-        """校验只新增本轮记录，失败时恢复旧内容，成功后统一保存为可读 JSON。"""
-        archive = self.output / "chat" / session
-        facts = dict(asdict(inputs), experience_session_id=session, evidence=self.resolve_evidence(inputs))
-        # Gate 的原因是 JSON 字符串，展开后可直接阅读三项指标及决定晋级的那一项。
-        if isinstance(inputs.reason, str):
-            try:
-                decision = json.loads(inputs.reason)
-            except ValueError:
-                decision = None
-            if isinstance(decision, dict):
-                facts["reason"] = decision
-        prompt = json.dumps(dict(experience_file=str(self.path), record=facts), ensure_ascii=False, indent=2)
-        deadline = self.runtime.load_record("run").get("deadline")
-        timeout = None if deadline is None else deadline - time.time()
-        if timeout is not None and timeout <= 0:
-            raise TimeoutError("Search time budget exhausted")
-
-        try:
-            exit_code, _ = run_agent(
-                self.output, prompt, archive=archive, role="performance_experience",
-                user_prompt=user_prompt, timeout=timeout, archive_outputs=False, variables={"experience": history},
-            )
-            if exit_code:
-                raise ValueError(f"Experience update failed: {archive}")
-            updated = load_experience(self.output)
-            require(len(updated) == len(history) + 1 and updated[:-1] == history,
-                    "Experience must append one record without changing history")
-            current = updated[-1]
-            require(current.keys() == facts.keys() | set(EXPERIENCE_FIELDS), "Unexpected experience fields")
-            require(all(current[key] == value for key, value in facts.items()),
-                    "Experience identities, measurements or evidence differ from this attempt")
-            write_readable_json(self.path, updated)
-        except BaseException:
-            write_readable_json(self.path, history)
-            raise
 
     def collect_inputs(self, event: dict) -> ExperienceInput:
         """按框架记录的实际评测 ID 查询执行，覆盖复用的 Train 和父版本 Val。"""
@@ -182,7 +259,7 @@ class ExperienceManager:
         paths = {"attempt": str(self.output / "run" / "experience" / f"{inputs.attempt_id}-input.json")}
         for role, session in (("diagnose", inputs.diagnose_session_id), ("optimize", inputs.optimize_session_id)):
             if session:
-                paths[role] = str(self.output / "chat" / str(UUID(session)))
+                paths[role] = str(self.output / "chat" / role / str(UUID(session)))
         if inputs.failed_stage in ("optimize", "diagnose"):
             diff = self.runtime.load_state(f"failed-diff:{inputs.attempt_id}:{inputs.failed_stage}")
             if diff:
@@ -208,7 +285,10 @@ class ExperienceManager:
             return None
 
     def _failed_artifacts(self, key: str, execution_id: str) -> dict:
-        """框架的 artifact 接口只支持已提交调用和部分被拒诊断，失败优化按归档摘要核验。"""
+        """框架的 artifact 接口只支持已提交调用和部分被拒诊断。
+
+        失败优化按归档摘要核验。
+        """
         root = self.output / "run"
         result = {}
         with open_regular(root, "archive.jsonl") as records:

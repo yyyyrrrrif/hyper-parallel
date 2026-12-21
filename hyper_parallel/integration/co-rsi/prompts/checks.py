@@ -131,7 +131,13 @@ def distributed_replay(content, workspace):
         _check_first_loss(record, steps[0]["loss"])
 
 
-EXPERIENCE_FIELDS = ("reference", "change", "expectation", "actual", "experience")
+EXPERIENCE_FIELDS = (
+    "reference", "change", "expectation", "actual", "experience", "decision", "limitations",
+)
+EXPERIENCE_METADATA_FIELDS = (
+    "stage", "run_id", "session_id", "status", "started_at", "duration_s", "attempt_id", "parent_id",
+    "candidate_id", "evaluation_id", "result_summary", "evidence",
+)
 
 
 def load_experience(output: Path) -> list[dict]:
@@ -139,21 +145,65 @@ def load_experience(output: Path) -> list[dict]:
     return experience_history(read_regular(output, "experience.json"), output)
 
 
+def load_stage_experience(output: Path, stage: str) -> list[dict]:
+    """读取当前实验中与指定 stage 同名的短期记忆。"""
+    return [record for record in load_experience(output) if record["stage"] == stage]
+
+
 def experience_history(content: bytes, workspace: Path) -> list[dict]:
-    """顶层经验文件为 JSON 数组，每轮 ID 唯一，五个经验字段均为非空文本。"""
-    records = checked_type(load_json_strict(content), list, "experience history")
+    """读取新版记忆文档，兼容旧版 attempt 记录数组。"""
+    document = load_json_strict(content)
+    if isinstance(document, list):
+        records = [
+            dict(
+                stage="attempt", run_id=row.get("run_id"), session_id=row.get("experience_session_id", "legacy"),
+                status=row.get("status", "unknown"), started_at=None, duration_s=None,
+                attempt_id=row.get("attempt_id"), parent_id=row.get("parent_id"), candidate_id=row.get("candidate_id"),
+                evaluation_id=None, result_summary=row.get("reason"),
+                evidence={**row.get("evidence", {}), "evaluations": row.get("evaluations", {})},
+                **{key: row.get(key) or "旧版记录未提供" for key in EXPERIENCE_FIELDS},
+            )
+            for row in document
+        ]
+    else:
+        document = checked_type(document, dict, "experience document")
+        require(document.keys() == {"context", "memories"}, "Unexpected experience document fields")
+        context = checked_type(document.get("context"), dict, "experience context")
+        require({"environment", "model", "dataset"} <= context.keys(), "Missing experiment context fields")
+        for key in ("environment", "model", "dataset"):
+            require(key in context, f"Missing experience context: {key}")
+        records = checked_type(document.get("memories"), list, "experience memories")
     identities = set()
     for record in records:
         checked_type(record, dict, "experience record")
-        for key in ("run_id", "attempt_id", "status", "experience_session_id", *EXPERIENCE_FIELDS):
+        expected_fields = set(EXPERIENCE_METADATA_FIELDS + EXPERIENCE_FIELDS)
+        require(record.keys() == expected_fields, "Unexpected experience memory fields")
+        for key in ("stage", "status", *EXPERIENCE_FIELDS):
             value = record.get(key)
             require(isinstance(value, str) and bool(value.strip()), f"Invalid experience field: {key}")
-        require(re.fullmatch(r"attempt-[0-9]+", record["attempt_id"]) is not None, "Invalid experience attempt_id")
-        identity = (record["run_id"], record["attempt_id"])
+        session = record.get("session_id")
+        evaluation_id = record.get("evaluation_id")
+        require(session is None or (isinstance(session, str) and bool(session.strip())),
+                "Invalid experience session_id")
+        require(session is not None or (isinstance(evaluation_id, str) and bool(evaluation_id.strip())),
+                "A stage without chat requires an evaluation_id")
+        require(record.get("run_id") is None or isinstance(record.get("run_id"), str), "Invalid experience run_id")
+        require(record.get("started_at") is None or isinstance(record["started_at"], str),
+                "Invalid experience started_at")
+        duration = record.get("duration_s")
+        require(duration is None or (type(duration) in (int, float) and math.isfinite(duration) and duration >= 0),
+                "Invalid experience duration_s")
+        attempt_id = record.get("attempt_id")
+        require(attempt_id is None or re.fullmatch(r"(?:attempt|repair)-[0-9]+", attempt_id) is not None,
+                "Invalid experience attempt_id")
+        for key in ("parent_id", "candidate_id", "evaluation_id"):
+            require(record.get(key) is None or isinstance(record[key], str), f"Invalid experience {key}")
+        identity = (record["run_id"], record["stage"], session, evaluation_id)
         require(identity not in identities, f"Duplicate experience: {identity}")
         identities.add(identity)
-        checked_type(record.get("evaluations"), dict, "experience evaluations")
-        checked_type(record.get("evidence"), dict, "experience evidence")
+        require(isinstance(record.get("evidence"), (dict, list)), "Invalid experience evidence")
+        if "evaluations" in record:
+            checked_type(record.get("evaluations"), dict, "experience evaluations")
     return records
 
 

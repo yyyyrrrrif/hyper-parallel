@@ -118,7 +118,25 @@ class PerformanceRuntime:
         with self.progress.stage("baseline", snapshot_id=snapshot, evaluation_id=key) as outcome:
             report = self.runtime.evaluate(key, snapshot, "val")
             outcome["report"] = report
-            return report
+        self._record_evaluation_memory("baseline", report, outcome)
+        return report
+
+    def _record_evaluation_memory(self, stage, report, outcome, *, attempt_id=None, parent_id=None):
+        """为没有 Agent chat 的正式评测生成带评测证据的短期记忆。"""
+        session = None
+        evaluation_id = report["evaluation_id"]
+        try:
+            self.experience.record_stage_memory(
+                stage, session, dict(
+                    status="completed" if passed(report) else "failed",
+                    started_at=outcome.get("started_at"), duration_s=outcome.get("duration_s"),
+                    attempt_id=attempt_id, parent_id=parent_id, candidate_id=report.get("snapshot_id"),
+                    evaluation_id=evaluation_id, result_summary=report.get("metrics", report.get("warning")),
+                    chat=None, evidence={"evaluation_id": report["evaluation_id"]},
+                ), user_prompt=self.user_prompt,
+            )
+        except Exception as error:
+            self.progress.write(stage, "memory_unavailable", session_id=evaluation_id, error=str(error))
 
     def _repair_baseline(self, attempt, report, previous):
         """将失败证据交给修复角色，沿用框架的快照、编辑范围和源码检查。"""
@@ -137,26 +155,50 @@ class PerformanceRuntime:
         diagnosis = DiagnosisReport(parent, json.dumps(failure, ensure_ascii=False, indent=2))
         common = dict(attempt=attempt, parent=parent, ctx=self.runtime.context(attempt), history=())
         key = f"{attempt}:optimize"
+        mutation = None
+        candidate = None
+        error = None
+        outcome = {}
         with self.progress.stage("baseline_repair", parent=parent, repair_id=attempt) as outcome:
             try:
                 mutation = self.runtime.call(self.operators.optimize, key=key,
                                              stage_input=dict(common, diagnosis=diagnosis))
-            finally:
-                outcome["session_id"] = self.experience.operator_session(key)
-            candidate = mutation["snapshot_id"]
-            if not candidate:
-                outcome.update(status="failed", error="No source changes")
-                self.runtime.finish_attempt(attempt, "no_change", "No source changes")
-                return None
-            outcome["snapshot_id"] = candidate
-            self.runtime.record_candidate(attempt, parent, mutation, report)
-            check = self.runtime.call(self.operators.filter, key=f"{attempt}:filter",
-                                      stage_input=dict(common, mutation=mutation, report=report))
-            if not check.accepted:
-                outcome.update(status="failed", error=check.reason)
-                self.runtime.finish_attempt(attempt, "rejected_filter", check.reason, candidate=candidate)
-                return None
-            return candidate
+                candidate = mutation["snapshot_id"]
+                if not candidate:
+                    outcome.update(status="failed", error="No source changes")
+                    self.runtime.finish_attempt(attempt, "no_change", "No source changes")
+                else:
+                    outcome["snapshot_id"] = candidate
+                    self.runtime.record_candidate(attempt, parent, mutation, report)
+                    check = self.runtime.call(
+                        self.operators.filter, key=f"{attempt}:filter",
+                        stage_input=dict(common, mutation=mutation, report=report),
+                    )
+                    if not check.accepted:
+                        outcome.update(status="failed", error=check.reason)
+                        self.runtime.finish_attempt(attempt, "rejected_filter", check.reason, candidate=candidate)
+                        candidate = None
+            except Exception as exc:
+                error = exc
+                outcome.update(status="failed", error=str(exc))
+            session = self.experience.operator_session(key)
+            outcome["session_id"] = session
+        if session:
+            try:
+                self.experience.record_stage_memory(
+                    "baseline_repair", session, dict(
+                        status="failed" if error or candidate is None else "completed",
+                        started_at=outcome.get("started_at"), duration_s=outcome.get("duration_s"),
+                        attempt_id=attempt, parent_id=parent,
+                        candidate_id=mutation.get("snapshot_id") if mutation else None,
+                    ), user_prompt=self.user_prompt,
+                )
+            except Exception as memory_error:
+                self.progress.write("baseline_repair", "memory_unavailable", attempt=attempt_number(attempt),
+                                    session_id=session, error=str(memory_error))
+        if error:
+            raise error
+        return candidate
 
     def evaluate(self, key, snapshot, split):
         """默认搜索会再次请求基线，直接复用已通过的正式报告。"""
@@ -175,7 +217,10 @@ class PerformanceRuntime:
                 attempt, parent, candidate, parent_report=self.validation_report(parent),
             )
             result["report"] = reports[0]
-            return reports
+        self._record_evaluation_memory(
+            "val", reports[0], result, attempt_id=attempt, parent_id=parent,
+        )
+        return reports
 
     def record_experience(self, event):
         """归档本轮事实，按晋级版本的 Val 标记达标状态并总结经验。"""
@@ -210,22 +255,46 @@ class PerformanceRuntime:
         with self.progress.stage("train", parent=stage_input.get("parent"), attempt=attempt_number(attempt)) as outcome:
             report = self.runtime.call(operator, stage_input=stage_input, key=key)
             outcome.update(report=report, profile_reused=report.get("evaluation_id") != f"{attempt}:train")
-            return report
+        self._record_evaluation_memory(
+            "train", report, outcome, attempt_id=attempt, parent_id=stage_input.get("parent"),
+        )
+        return report
 
     def _run_agent(self, operator, stage_input, key):
         """为诊断和优化注入历史经验，无论成败都记录可用的会话 ID。"""
         number = attempt_number(stage_input["attempt"])
         parent = stage_input.get("parent")
-        with self.progress.stage(operator.stage, parent=parent, attempt=number) as outcome:
+        result = None
+        error = None
+        session = None
+        outcome = {}
+        try:
+            with self.progress.stage(operator.stage, parent=parent, attempt=number) as outcome:
+                try:
+                    result = self.runtime.call(operator, stage_input=stage_input, key=key)
+                    if operator.stage == "optimize":
+                        outcome["snapshot_id"] = result.get("snapshot_id")
+                finally:
+                    # 被拒或失败的候选也需在进度日志中关联会话证据。
+                    session = self.experience.operator_session(key)
+                    if session:
+                        outcome["session_id"] = session
+                        self.save_state(key=f"session:{key}", value=session)
+        except Exception as exc:
+            error = exc
+        if session:
             try:
-                result = self.runtime.call(operator, stage_input=stage_input, key=key)
-            finally:
-                # 被拒的候选也需要会话证据，供反思 Agent 定位失败原因。
-                session = self.experience.operator_session(key)
-                if session:
-                    outcome["session_id"] = session
-                    self.save_state(key=f"session:{key}", value=session)
-
-            if operator.stage == "optimize":
-                outcome["snapshot_id"] = result.get("snapshot_id")
-            return result
+                self.experience.record_stage_memory(
+                    operator.stage, session, dict(
+                        status="failed" if error else "completed",
+                        started_at=outcome.get("started_at"),
+                        duration_s=outcome.get("duration_s"), attempt_id=stage_input["attempt"],
+                        parent_id=parent, candidate_id=result.get("snapshot_id") if result else None,
+                    ), user_prompt=self.user_prompt,
+                )
+            except Exception as memory_error:
+                self.progress.write(operator.stage, "memory_unavailable", attempt=number,
+                                    session_id=session, error=str(memory_error))
+        if error:
+            raise error
+        return result

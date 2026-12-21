@@ -31,7 +31,7 @@ from corsi.substrate.storage._archive_storage import checked_path, read_regular
 
 from config import AGENT_MAX_ATTEMPTS
 from prompts import render_prompt
-from prompts.checks import RequiredOutput, load_experience
+from prompts.checks import RequiredOutput, load_stage_experience
 from util import json_object, write_readable_json
 
 
@@ -329,9 +329,11 @@ def main() -> int:
     print(f"Agent archive: {archive}", flush=True)
     context_prompt = Path(prompt_file).read_text(encoding="utf-8")
     archive = Path(archive)
+    stage = {"performance_optimize": "optimize", "prepare_baseline_repair": "baseline_repair"}.get(role, role)
     exit_code, _ = run_agent(
         Path.cwd(), context_prompt, archive=archive, role=role, user_prompt=user_prompt,
-        variables={"experience": load_experience(archive.parent.parent), "optimization": json.loads(objective)},
+        variables={"experience": load_stage_experience(archive.parents[2], stage),
+                   "optimization": json.loads(objective)},
     )
     return exit_code
 

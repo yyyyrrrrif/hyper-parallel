@@ -37,7 +37,7 @@ from config import (
     GATE_DEVICE_MEMORY_TOLERANCE, GATE_HOST_MEMORY_TOLERANCE, GATE_MFU_TOLERANCE, MAX_PRODUCT_BYTES,
 )
 from agent import run_agent
-from prompts.checks import load_experience
+from prompts.checks import load_stage_experience
 from util import passed, require
 
 
@@ -109,7 +109,7 @@ class PerformanceDiagnoser(DiagnoseOperator):
             exit_code, _ = run_agent(
                 workspace, prompt, archive=archive, role="performance_diagnose",
                 user_prompt=self.user_prompt, timeout=self.timeout,
-                variables={"experience": load_experience(self.archive_root.parent),
+                variables={"experience": load_stage_experience(self.archive_root.parent.parent, "diagnose"),
                            "optimization": json.loads(self.objective)},
             )
             if exit_code:
@@ -131,6 +131,7 @@ class PerformanceOptimizer(AgenticMutator):
         agent = self.config["agent"]
         args = list(agent["args"])
         args[args.index("performance_optimize")] = "prepare_baseline_repair"
+        args[2] = str(Path(args[2]).parent.parent / "baseline_repair" / "{session_id}")
         repair.config = dict(self.config, agent=dict(agent, args=args))
         return AgenticMutator.optimize(repair, candidate, diagnosis, ctx)
 

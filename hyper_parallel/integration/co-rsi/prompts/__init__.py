@@ -45,7 +45,7 @@ def _render_template(template: str, substitutions: dict, path: Path) -> str:
 def _failure_context(archive: Path, values: dict) -> str:
     """注入会话信息及该角色实际已有的失败记录和优化经验。"""
     blocks = [f"当前会话归档目录为 `{archive}`。任务配置与本轮证据见 CONTEXT，"
-              "历史会话见实验目录的 `progress.jsonl` 和 `chat/<session_id>/`。"]
+              "历史会话见实验目录的 `progress.jsonl` 和 `chat/<stage>/<session_id>/`。"]
     if values["failure"] not in ("无", "[]", ""):
         blocks.append(f"本次角色之前尝试的失败历史：\n\n{values['failure']}")
     if values["experience"] not in ("[]", "", "无"):

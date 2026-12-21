@@ -74,14 +74,14 @@ prepare s3中按照adapter协议生成满足特定输入进行不同功能的验
 
 复用了co rsi经验机制的一些流程，比如使用一些回调收集关键的id
 
-调用一个agent进行经验总结，根据session id（描述agent会话）和execute id（描述benchmark执行情况）生成一条总结写入到experience json中，总结包含参考、修改点、预期收益、实际收益、经验教训之类的
+短期记忆保存在 `experience.json`，文件级上下文记录环境、模型和数据集。每个 stage 生成独立记忆，程序写入 stage、run/session ID、状态、时间、attempt、快照和评测关联字段；Agent 从对应 chat 和产物抽取参考、改动、预期、实际结果、经验、决策及局限。没有 Agent chat 的评测阶段由程序依据评测结果生成记忆。
 
-common prompt有占位符，将experience json内容填入
+调用每个 Agent stage 前，只将当前短期记忆中与该 stage 同名的记录放入 common prompt。长期记忆将在后续阶段设计和实现。
 
 ## 输出目录结构
 
 - benchmark 下面是execute id，记录了每次adapter执行的信息
-- chat 下面是session id，记录了每个session的信息
+- chat 按 `chat/<stage>/<session_id>/` 保存各阶段会话
 - prepare_xxx 每个prepare阶段自己的产物目录
 - source 归档的源码
 - run co rsi自己生成的目录

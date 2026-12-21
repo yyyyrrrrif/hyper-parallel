@@ -1,10 +1,10 @@
 ## 目标
 
-核对本轮执行证据并追加可供后续轮次使用的优化经验。
+核对阶段证据并追加一条身份和生命周期字段准确的短期经验记忆。
 
 ## 任务
 
-核对 CONTEXT 的 `record` 及 `record.evidence` 指向的会话、评测和可能的 `rejected_diff`，向 `experience_file` 追加本轮经验。
+核对 CONTEXT 的 `record` 固定字段及 evidence 指向的 stage chat（如适用）、评测和阶段产物。有 chat 时从该 stage 的 chat 与证据中抽取经验；没有 chat 时只依据程序提供的结果事实总结，不推测不存在的对话。向 `experience_file` 的 `memories` 数组追加一条记忆。
 
 只总结，不修改源码或评测证据，不启动训练、评测或其他 Agent。区分实际交付与撤回尝试、事实与推测，保留证据局限。
 
@@ -14,7 +14,7 @@
   {
     "path": "experience.json",
     "scope": "workspace",
-    "description": "保留历史数组，末尾追加本轮一个对象，原样保留 record。补充五个非空中文字段：reference 说明证据、出处和不确定性；change 说明实际改动、前后行为及重试差异；expectation 还原事前预期，未知则注明，不从结果倒推；actual 对照 parent、candidate 的正式 Val，比较 MFU、精度、显存和内存，失败说明阶段和证据；experience 总结有效条件、收益受限原因、遗漏点及重试前核实项，注明证据局限。run_id 与 attempt_id 组合唯一；写入同目录临时文件后原子替换。",
+    "description": "保留文件级 context 与已有 memories，末尾追加且只追加一个对象。原样保留 record 中所有程序固定字段，包括 stage、run_id、session_id、status、started_at、duration_s、attempt_id、parent_id、candidate_id、evaluation_id、result_summary 和 evidence，禁止改写。补充七个非空中文字段：reference 说明证据来源和不确定性；change 说明实际改动及前后行为；expectation 还原事前预期，未知则注明；actual 记录本阶段观察结果，评测阶段比较正式指标；experience 总结有效条件和可复用教训；decision 说明本阶段决策及理由；limitations 说明证据缺口和适用边界。不得从结果倒推预期或编造证据。通过同目录临时文件原子替换。",
     "checks": ["experience_history"]
   }
 ]

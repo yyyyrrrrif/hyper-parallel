@@ -96,10 +96,11 @@ def _search_operators(task, remaining, stage_timeout):
         command=sys.executable,
         env=["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH",
              "PATH", "VIRTUAL_ENV", "PYTHONNOUSERSITE"],
-        args=["-m", "agent", str(chat / "{session_id}"), "performance_optimize", "{prompt_file}",
+        args=["-m", "agent", str(chat / "optimize" / "{session_id}"), "performance_optimize", "{prompt_file}",
               task.constraints, objective],
     )
-    diagnosis = dict(objective=objective, archive_root=str(chat), user_prompt=task.constraints, timeout=remaining)
+    diagnosis = dict(objective=objective, archive_root=str(chat / "diagnose"), user_prompt=task.constraints,
+                     timeout=remaining)
     optimization = dict(agent=agent, max_product_bytes=MAX_PRODUCT_BYTES, timeout=stage_timeout, objective=objective)
     rollout = dict(sample_size=1, exploration_fraction=0, success_threshold=1)
     module = "orchestrator.operators"

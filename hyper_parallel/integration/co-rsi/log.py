@@ -28,7 +28,7 @@ from util import evaluation_failure, passed
 
 def attempt_number(attempt_id: str | None) -> int | None:
     """从尝试标识提取轮次编号，基线和最终审计没有轮次。"""
-    return int(attempt_id.removeprefix("attempt-")) if attempt_id else None
+    return int(attempt_id.rsplit("-", 1)[-1]) if attempt_id else None
 
 
 def _message(error: object) -> str:
@@ -79,6 +79,7 @@ class Progress:
         started = time.monotonic()
         self.write(name, "started", **fields)
         result = {key: fields[key] for key in ("attempt", "session_id", "snapshot_id") if key in fields}
+        result["started_at"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
         try:
             yield result
             report = result.pop("report", None)
@@ -93,7 +94,8 @@ class Progress:
         finally:
             result.pop("report", None)
             status = result.pop("status", "completed")
-            self.write(name, status, duration_s=round(time.monotonic() - started, 3), **result)
+            result["duration_s"] = round(time.monotonic() - started, 3)
+            self.write(name, status, **result)
 
 
 def evaluation_fields(report: dict) -> dict:
