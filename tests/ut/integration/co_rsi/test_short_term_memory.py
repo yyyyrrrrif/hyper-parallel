@@ -256,6 +256,23 @@ class StageMemoryTest(unittest.TestCase):
                     result = runtime._run_agent(operator, inputs, "attempt-0:optimize")
                     self.assertEqual(result, {"snapshot_id": "candidate"})
 
+    def test_diagnose_memory_accepts_diagnosis_report(self):
+        """DiagnosisReport is not a mapping and still records completed memory."""
+        runtime = self._runtime()
+        diagnosis = types.SimpleNamespace(parent_snapshot_id="parent", summary="diagnosis")
+        runtime.runtime.call.return_value = diagnosis
+        operator = types.SimpleNamespace(stage="diagnose")
+        inputs = {"attempt": "attempt-0", "parent": "parent"}
+        result = runtime._run_agent(operator, inputs, "attempt-0:diagnose")
+        self.assertIs(result, diagnosis)
+        call = runtime.experience.record_stage_memory.call_args
+        self.assertEqual(call.args[:2], ("diagnose", "session-1"))
+        fields = call.args[2]
+        self.assertEqual(fields["status"], "completed")
+        self.assertEqual(fields["attempt_id"], "attempt-0")
+        self.assertEqual(fields["parent_id"], "parent")
+        self.assertIsNone(fields["candidate_id"])
+
     def test_evaluation_memory_uses_null_session_and_evaluation_identity(self):
         """Pure evaluation memory retains the formal report identity."""
         runtime = self._runtime()

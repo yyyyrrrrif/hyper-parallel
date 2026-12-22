@@ -268,6 +268,7 @@ class PerformanceRuntime:
         number = attempt_number(stage_input["attempt"])
         parent = stage_input.get("parent")
         result = None
+        candidate = None
         error = None
         session = None
         outcome = {}
@@ -276,7 +277,8 @@ class PerformanceRuntime:
                 try:
                     result = self.runtime.call(operator, stage_input=stage_input, key=key)
                     if operator.stage == "optimize":
-                        outcome["snapshot_id"] = result.get("snapshot_id")
+                        candidate = result.get("snapshot_id")
+                        outcome["snapshot_id"] = candidate
                 finally:
                     # 被拒或失败的候选也需在进度日志中关联会话证据。
                     session = self.experience.operator_session(key)
@@ -292,7 +294,7 @@ class PerformanceRuntime:
                         status="failed" if error else "completed",
                         started_at=outcome.get("started_at"),
                         duration_s=outcome.get("duration_s"), attempt_id=stage_input["attempt"],
-                        parent_id=parent, candidate_id=result.get("snapshot_id") if result else None,
+                        parent_id=parent, candidate_id=candidate,
                     ), user_prompt=self.user_prompt,
                 )
             except Exception as memory_error:
