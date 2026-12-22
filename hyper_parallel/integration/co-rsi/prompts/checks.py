@@ -140,14 +140,42 @@ EXPERIENCE_METADATA_FIELDS = (
 )
 
 
+PREPARATION_MEMORY_STAGES = (
+    "prepare_model_analysis", "prepare_model_integration", "prepare_single_device_check", "prepare_distributed_check",
+)
+STAGE_MEMORY_DEPENDENCIES = {
+    "prepare_model_integration": PREPARATION_MEMORY_STAGES[:1],
+    "prepare_single_device_check": PREPARATION_MEMORY_STAGES[:2],
+    "prepare_distributed_check": PREPARATION_MEMORY_STAGES[:3],
+    "baseline_repair": (*PREPARATION_MEMORY_STAGES, "baseline"),
+    "diagnose": (*PREPARATION_MEMORY_STAGES, "baseline", "baseline_repair", "train", "val"),
+    "optimize": (*PREPARATION_MEMORY_STAGES, "baseline", "baseline_repair", "train", "val", "diagnose"),
+    "experience": (*PREPARATION_MEMORY_STAGES, "baseline", "baseline_repair", "train", "val", "diagnose", "optimize"),
+}
+
+
 def load_experience(output: Path) -> list[dict]:
     """从实验目录读取已校验的优化历史。"""
     return experience_history(read_regular(output, "experience.json"), output)
 
 
 def load_stage_experience(output: Path, stage: str) -> list[dict]:
-    """读取当前实验中与指定 stage 同名的短期记忆。"""
-    return [record for record in load_experience(output) if record["stage"] == stage]
+    """读取当前实验的同名阶段历史及显式依赖的上游记忆。"""
+    return select_stage_experience(load_experience(output), stage)
+
+
+def select_stage_experience(memories: list[dict], stage: str) -> list[dict]:
+    """从已校验记忆中按依赖筛选，保留原始顺序、身份和失败记录。
+
+    Args:
+        memories: 当前实验中已通过校验的记忆。
+        stage: 消费记忆的阶段名称。
+
+    Returns:
+        全部同名历史及显式上游阶段记录；未配置依赖时只返回同名历史。
+    """
+    stages = {stage, *STAGE_MEMORY_DEPENDENCIES.get(stage, ())}
+    return [record for record in memories if record["stage"] in stages]
 
 
 def experience_history(content: bytes, workspace: Path) -> list[dict]:

@@ -104,6 +104,50 @@ class StageMemoryTest(unittest.TestCase):
         self.assertEqual([row["session_id"] for row in rows], ["session-1"])
         self.assertEqual(rows[0]["duration_s"], 2)
 
+    def test_stage_dependencies_preserve_full_history_and_order(self):
+        """Retain all same-stage and upstream attempts in their original order."""
+        preparation = ["prepare_model_analysis", "prepare_model_integration",
+                       "prepare_single_device_check", "prepare_distributed_check"]
+        expected = {
+            "prepare_model_analysis": {preparation[0]},
+            "prepare_model_integration": set(preparation[:2]),
+            "prepare_single_device_check": set(preparation[:3]),
+            "prepare_distributed_check": set(preparation),
+            "baseline_repair": {*preparation, "baseline", "baseline_repair"},
+            "diagnose": {*preparation, "baseline", "baseline_repair", "train", "val", "diagnose"},
+            "optimize": {*preparation, "baseline", "baseline_repair", "train", "val", "diagnose", "optimize"},
+            "experience": {*preparation, "baseline", "baseline_repair", "train", "val",
+                           "diagnose", "optimize", "experience"},
+            "train": {"train"},
+            "custom_stage": {"custom_stage"},
+        }
+        stages = [*preparation, "baseline", "baseline_repair", "train", "val", "diagnose", "optimize",
+                  "experience", "attempt", "custom_stage", "unrelated"]
+        memories = [{"stage": stage, "status": status, "session_id": f"{stage}-{status}"}
+                    for stage in stages for status in ("failed", "completed")]
+        for stage, allowed in expected.items():
+            with self.subTest(stage=stage):
+                wanted = [record for record in memories if record["stage"] in allowed]
+                actual = self.checks.select_stage_experience(memories, stage)
+                self.assertEqual(actual, wanted, f"stage={stage}: expected={wanted}, got={actual}")
+                self.assertEqual(len(actual), len(allowed) * 2)
+                self.assertTrue(all(left is right for left, right in zip(actual, wanted)))
+                with patch.object(self.checks, "load_experience", return_value=memories):
+                    self.assertEqual(self.checks.load_stage_experience(self.output, stage), wanted)
+        self.assertEqual(self.checks.select_stage_experience([], "optimize"), [])
+
+    def test_extractor_receives_upstream_preparation_memory(self):
+        """Extraction and stage invocation share the same dependency selector."""
+        with patch.object(self.experience, "run_agent", side_effect=self._extract) as agent:
+            self.manager.record_stage_memory("prepare_model_analysis", "analysis-session", {"status": "failed"})
+            self.manager.record_stage_memory("prepare_model_integration", "integration-session", {})
+        received = agent.call_args.kwargs["variables"]["experience"]
+        self.assertEqual([record["stage"] for record in received], ["prepare_model_analysis"])
+        self.assertEqual(received[0]["status"], "failed")
+        rows = self.checks.load_stage_experience(self.output, "prepare_model_integration")
+        self.assertEqual([record["stage"] for record in rows],
+                         ["prepare_model_analysis", "prepare_model_integration"])
+
     def test_failed_extraction_restores_history(self):
         """Invalid Agent output cannot leave the existing memory corrupted."""
         original = json.loads(self.manager.path.read_text())
@@ -244,7 +288,8 @@ class StageMemoryTest(unittest.TestCase):
         runtime.runtime.call.return_value = {"snapshot_id": None}
         with patch.object(self.runtime, "evaluation_fields", return_value={"execution_id": None}):
             with patch.object(self.runtime, "evaluation_failure", return_value="failed"):
-                result = runtime._repair_baseline("repair-0", {"snapshot_id": "parent", "evaluation_id": "baseline"}, None)
+                result = runtime._repair_baseline(
+                    "repair-0", {"snapshot_id": "parent", "evaluation_id": "baseline"}, None)
         self.assertIsNone(result)
         fields = runtime.experience.record_stage_memory.call_args.args[2]
         self.assertEqual(fields["status"], "failed")

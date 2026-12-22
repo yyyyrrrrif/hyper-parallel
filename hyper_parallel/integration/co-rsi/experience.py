@@ -31,7 +31,7 @@ from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
 from agent import run_agent
 from log import Progress, attempt_number, session_id
-from prompts.checks import experience_history, load_experience
+from prompts.checks import experience_history, load_experience, select_stage_experience
 from prompts.adapter_protocol import AdapterOutput
 from util import json_object, passed, require, write_readable_json
 
@@ -141,7 +141,7 @@ class ExperienceManager:
         try:
             exit_code, _ = run_agent(
                 self.output, prompt, archive=archive, role="performance_experience", user_prompt=user_prompt,
-                archive_outputs=False, variables={"experience": [item for item in memories if item["stage"] == stage]},
+                archive_outputs=False, variables={"experience": select_stage_experience(memories, stage)},
             )
             if exit_code:
                 raise ValueError(f"Stage memory extraction failed: {stage}/{session}")
