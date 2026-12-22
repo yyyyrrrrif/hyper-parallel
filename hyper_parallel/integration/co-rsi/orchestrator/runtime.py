@@ -26,7 +26,7 @@ from corsi.substrate.storage.snapshot_store import ScopeViolation
 
 from experience import ExperienceManager
 from log import Progress, attempt_number, evaluation_fields
-from util import evaluation_failure, passed, require
+from util import evaluation_failure, passed, require, write_readable_json
 
 VERIFIED = "mfu_target_verified"
 
@@ -126,13 +126,16 @@ class PerformanceRuntime:
         session = None
         evaluation_id = report["evaluation_id"]
         try:
+            report_path = self.progress.output / "evaluation_reports" / f"{stage}-{attempt_id or 'baseline'}.json"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            write_readable_json(report_path, report)
             self.experience.record_stage_memory(
                 stage, session, dict(
                     status="completed" if passed(report) else "failed",
                     started_at=outcome.get("started_at"), duration_s=outcome.get("duration_s"),
                     attempt_id=attempt_id, parent_id=parent_id, candidate_id=report.get("snapshot_id"),
                     evaluation_id=evaluation_id, result_summary=report.get("metrics", report.get("warning")),
-                    chat=None, evidence={"evaluation_id": report["evaluation_id"]},
+                    chat=None, evidence={"evaluation_id": report["evaluation_id"], "report": str(report_path)},
                 ), user_prompt=self.user_prompt,
             )
         except Exception as error:

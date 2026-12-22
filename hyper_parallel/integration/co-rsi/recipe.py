@@ -94,7 +94,7 @@ def _search_operators(task, remaining, stage_timeout):
     agent = dict(
         backend="command",
         command=sys.executable,
-        env=["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH",
+        env=["CODEX_HOME", "CO_RSI_MEMORY_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH",
              "PATH", "VIRTUAL_ENV", "PYTHONNOUSERSITE"],
         args=["-m", "agent", str(chat / "optimize" / "{session_id}"), "performance_optimize", "{prompt_file}",
               task.constraints, objective],

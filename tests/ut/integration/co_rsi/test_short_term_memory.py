@@ -73,6 +73,7 @@ class StageMemoryTest(unittest.TestCase):
         self.addCleanup(scope.stop)
         _load("config", ROOT / "config.py")
         _load("util", ROOT / "util.py")
+        _load("long_term_memory", ROOT / "long_term_memory.py")
         self.prompts = _load("prompts", ROOT / "prompts/__init__.py")
         self.checks = sys.modules["prompts.checks"]
         self.agent = _load("agent", ROOT / "agent.py")
@@ -141,7 +142,7 @@ class StageMemoryTest(unittest.TestCase):
         with patch.object(self.experience, "run_agent", side_effect=self._extract) as agent:
             self.manager.record_stage_memory("prepare_model_analysis", "analysis-session", {"status": "failed"})
             self.manager.record_stage_memory("prepare_model_integration", "integration-session", {})
-        received = agent.call_args.kwargs["variables"]["experience"]
+        received = agent.call_args.kwargs["variables"]["experience"]["short_term"]
         self.assertEqual([record["stage"] for record in received], ["prepare_model_analysis"])
         self.assertEqual(received[0]["status"], "failed")
         rows = self.checks.load_stage_experience(self.output, "prepare_model_integration")
@@ -198,7 +199,7 @@ class StageMemoryTest(unittest.TestCase):
     def test_all_role_templates_render_with_stage_history(self):
         """All preparation and performance roles retain the current prompt protocol."""
         for path in (ROOT / "prompts").glob("*.md"):
-            if path.stem == "common":
+            if path.stem in ("common", "long_term_experience"):
                 continue
             with self.subTest(role=path.stem):
                 goal, prompt, outputs = self.prompts.render_prompt(

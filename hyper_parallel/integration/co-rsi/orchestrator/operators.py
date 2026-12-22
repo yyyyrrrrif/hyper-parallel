@@ -37,6 +37,7 @@ from config import (
     GATE_DEVICE_MEMORY_TOLERANCE, GATE_HOST_MEMORY_TOLERANCE, GATE_MFU_TOLERANCE, MAX_PRODUCT_BYTES,
 )
 from agent import run_agent
+from long_term_memory import prompt_memories
 from prompts.checks import load_stage_experience
 from util import passed, require
 
@@ -109,7 +110,10 @@ class PerformanceDiagnoser(DiagnoseOperator):
             exit_code, _ = run_agent(
                 workspace, prompt, archive=archive, role="performance_diagnose",
                 user_prompt=self.user_prompt, timeout=self.timeout,
-                variables={"experience": load_stage_experience(self.archive_root.parent.parent, "diagnose"),
+                variables={"experience": prompt_memories(
+                    self.archive_root.parent.parent, "diagnose",
+                    load_stage_experience(self.archive_root.parent.parent, "diagnose"), query=prompt,
+                ),
                            "optimization": json.loads(self.objective)},
             )
             if exit_code:

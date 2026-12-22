@@ -36,6 +36,7 @@ from library.common.orchestrators.default import DefaultOrchestrator
 from agent import run_agent
 from config import EVALUATION_SEED
 from experience import ExperienceManager
+from long_term_memory import prompt_memories
 from log import Progress, attempt_number
 from prompts.adapter_protocol import AdapterHardware
 from prompts.checks import load_stage_experience
@@ -105,6 +106,8 @@ class Orchestrator(DefaultOrchestrator):
         except (InterruptedError, TimeoutError, ValueError) as error:
             print(str(error), flush=True)
             return 1
+        finally:
+            ExperienceManager(None, task.output).finalize_long_term(task.constraints)
 
     @staticmethod
     def _search(run, outcome):
@@ -194,7 +197,9 @@ class Preparation:
         with self.progress.stage(name, session_id=session_id) as result:
             exit_code, reason = run_agent(
                 output, prompt, archive=archive, role=name, user_prompt=self.user_prompt, timeout=remaining,
-                variables={"experience": load_stage_experience(output, name)},
+                variables={"experience": prompt_memories(
+                    output, name, load_stage_experience(output, name), query=prompt,
+                )},
             )
             if exit_code:
                 result.update(status="failed", error=reason)

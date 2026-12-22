@@ -31,6 +31,7 @@ from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
 from agent import run_agent
 from log import Progress, attempt_number, session_id
+from long_term_memory import LongTermMemory
 from prompts.checks import experience_history, load_experience, select_stage_experience
 from prompts.adapter_protocol import AdapterOutput
 from util import json_object, passed, require, write_readable_json
@@ -84,6 +85,7 @@ class ExperienceManager:
             except (OSError, json.JSONDecodeError):
                 model["config"] = "unavailable"
         context = dict(
+            experiment_id=str(uuid4()),
             environment=dict(platform=platform.platform(), python=sys.version, packages=packages),
             model=model,
             dataset="unknown: task input does not identify a dataset",
@@ -137,11 +139,21 @@ class ExperienceManager:
         archive_session = session or str(uuid4())
         archive = self.output / "chat" / "experience" / archive_session
         record["evidence"]["memory_extraction_chat"] = str(archive)
+        received_memory = {}
+        if chat_path:
+            context_path = Path(chat_path) / "memory-context.json"
+            if context_path.is_file():
+                received_memory = json.loads(context_path.read_text(encoding="utf-8"))
+                record["evidence"]["memory_context"] = str(context_path)
         prompt = json.dumps(dict(experience_file=str(self.path), record=record), ensure_ascii=False, indent=2)
         try:
             exit_code, _ = run_agent(
                 self.output, prompt, archive=archive, role="performance_experience", user_prompt=user_prompt,
-                archive_outputs=False, variables={"experience": select_stage_experience(memories, stage)},
+                archive_outputs=False, variables={"experience": {
+                    "short_term": select_stage_experience(memories, stage),
+                    "long_term": received_memory.get("long_term", [])
+                    if isinstance(received_memory, dict) else [],
+                }},
             )
             if exit_code:
                 raise ValueError(f"Stage memory extraction failed: {stage}/{session}")
@@ -156,9 +168,62 @@ class ExperienceManager:
             require(all(current.get(key) == value for key, value in record.items()),
                     "Stage memory extractor changed fixed stage metadata")
             write_readable_json(self.path, updated)
+            self._archive_long_term()
         except BaseException:
             write_readable_json(self.path, original)
             raise
+
+    def _archive_long_term(self) -> None:
+        """Best-effort sync of a validated short-term snapshot to durable storage."""
+        try:
+            store = LongTermMemory.from_environment()
+            if store is not None:
+                store.archive_experiment(self.path)
+        except Exception as error:
+            self.progress.write("long_term_memory", "archive_unavailable", error=str(error))
+
+    def finalize_long_term(self, user_prompt: str = "") -> None:
+        """Archive the final experiment state and extract versioned long-term lessons."""
+        try:
+            store = LongTermMemory.from_environment()
+            if store is None:
+                return
+            self._document()
+            archived = store.archive_experiment(self.path)
+            if store.is_summarized(archived["experiment_id"], archived["sha256"]):
+                return
+            archive = self.output / "chat" / "long_term_experience" / archived["sha256"]
+            document = json.loads(Path(archived["snapshot"]).read_text(encoding="utf-8"))
+            prompt = json.dumps({
+                "experiment_id": archived["experiment_id"],
+                "snapshot_sha256": archived["sha256"],
+                "experience_file": str(self.path),
+                "experience": document,
+                "allowed_source_record_ids": sorted(LongTermMemory.source_record_ids(
+                    document, archived["experiment_id"],
+                )),
+                "existing_lessons": store.retrieve(
+                    None, document.get("context", {}),
+                    query=json.dumps(document.get("memories", []), ensure_ascii=False),
+                ),
+            }, ensure_ascii=False, indent=2)
+            exit_code, reason = run_agent(
+                self.output, prompt, archive=archive, role="long_term_experience", user_prompt=user_prompt,
+                timeout=300, variables={"experience": []},
+            )
+            if exit_code:
+                raise ValueError(f"Long-term experience extraction failed: {reason}")
+            candidates = json.loads((archive / "outputs" / "lessons.json").read_text(encoding="utf-8"))
+            lesson_ids = store.publish_candidates(
+                candidates, document, experiment_id=archived["experiment_id"],
+                snapshot_sha256=archived["sha256"],
+            )
+            store.mark_summarized(archived["experiment_id"], archived["sha256"], lesson_ids)
+            self.progress.write("long_term_memory", "summarized", experiment_id=archived["experiment_id"],
+                                snapshot_sha256=archived["sha256"], lesson_ids=lesson_ids)
+        except Exception as error:
+            self.progress.write("long_term_memory", "summary_unavailable", error=str(error))
+            print(f"Long-term experience unavailable: {error}", flush=True)
 
     def _document(self) -> dict:
         """读取新格式文档，并在内存中兼容旧 attempt 数组。"""

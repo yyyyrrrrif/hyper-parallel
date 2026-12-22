@@ -27,6 +27,7 @@ from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.storage._archive_storage import read_regular
 
 from config import PRECISION_RTOL, VAL_STEPS
+from long_term_memory import LongTermMemory
 from util import checked_type, json_object, require
 
 
@@ -235,9 +236,16 @@ def experience_history(content: bytes, workspace: Path) -> list[dict]:
     return records
 
 
+def long_term_lessons(content: bytes, workspace: Path) -> None:
+    """Validate the knowledge schema of extracted long-term candidates."""
+    candidates = checked_type(load_json_strict(content), list, "long-term lesson candidates")
+    for candidate in candidates:
+        LongTermMemory.validate_lesson(candidate)
+
+
 CHECKS = {check.__name__: check for check in (
     python_compile, layout_pass, parallel_config, hardware_info,
-    single_device, distributed_replay, experience_history,
+    single_device, distributed_replay, experience_history, long_term_lessons,
 )}
 
 

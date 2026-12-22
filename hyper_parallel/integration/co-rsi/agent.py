@@ -30,6 +30,7 @@ from corsi.substrate.process.command import terminate
 from corsi.substrate.storage._archive_storage import checked_path, read_regular
 
 from config import AGENT_MAX_ATTEMPTS
+from long_term_memory import prompt_memories
 from prompts import render_prompt
 from prompts.checks import RequiredOutput, load_stage_experience
 from util import json_object, write_readable_json
@@ -280,6 +281,7 @@ def run_agent(
     started = time.monotonic()
     archive = archive.absolute()
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
+    write_readable_json(archive / "memory-context.json", (variables or {}).get("experience", {}))
     failures = []
     exit_code = 1
     for attempt in range(1, AGENT_MAX_ATTEMPTS + 1):
@@ -332,7 +334,10 @@ def main() -> int:
     stage = {"performance_optimize": "optimize", "prepare_baseline_repair": "baseline_repair"}.get(role, role)
     exit_code, _ = run_agent(
         Path.cwd(), context_prompt, archive=archive, role=role, user_prompt=user_prompt,
-        variables={"experience": load_stage_experience(archive.parents[2], stage),
+        variables={"experience": prompt_memories(
+                       archive.parents[2], stage, load_stage_experience(archive.parents[2], stage),
+                       query=objective + "\n" + context_prompt,
+                   ),
                    "optimization": json.loads(objective)},
     )
     return exit_code
