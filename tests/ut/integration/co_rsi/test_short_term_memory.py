@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 
-"""Regression tests for stage memory with external runtime dependencies mocked."""
+"""Regression tests for batch memory with external runtime dependencies mocked."""
 
 import importlib.util
 import json
@@ -38,7 +38,7 @@ def _load(name, path):
 
 
 class StageMemoryTest(unittest.TestCase):
-    """Test migration, extraction, Goal compatibility and failure isolation."""
+    """Test batch extraction, recovery, provenance and legacy compatibility."""
 
     def setUp(self):
         """Mock external services and load real memory implementations."""
@@ -81,237 +81,249 @@ class StageMemoryTest(unittest.TestCase):
         self.experience = _load("experience", ROOT / "experience.py")
         self.runtime = _load("co_rsi_test_runtime", ROOT / "orchestrator/runtime.py")
         self.manager = self.experience.ExperienceManager(types.SimpleNamespace(run_id="run-1"), self.output)
+        disabled = patch.object(self.experience.LongTermMemory, "from_environment", return_value=None)
+        disabled.start()
+        self.addCleanup(disabled.stop)
 
     def _extract(self, workspace, prompt, **options):
-        """Simulate only knowledge generation, preserving program-owned fields."""
+        """Simulate an independent extractor returning knowledge only."""
         payload = json.loads(prompt)
-        path = Path(payload["experience_file"])
-        document = json.loads(path.read_text())
-        record = dict(payload["record"])
-        record.update({field: "Evidence-limited observation" for field in self.checks.EXPERIENCE_FIELDS})
-        document["memories"].append(record)
-        path.write_text(json.dumps(document))
+        path = Path(payload["candidate_path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({key: "Evidence-limited observation" for key in self.checks.EXPERIENCE_FIELDS}))
         return 0, ""
 
-    def test_same_stage_filter_and_idempotent_append(self):
-        """Repeated identities and unrelated stages are excluded."""
+    def _rows(self):
+        """Read the published short-term records through their production validator."""
+        return self.checks.load_experience(self.output)
+
+    def test_prepare_has_one_extraction_for_four_stages(self):
+        """Stage facts are cheap; preparation produces exactly one aggregate."""
         with patch.object(self.experience, "run_agent", side_effect=self._extract) as agent:
-            self.manager.record_stage_memory("diagnose", "session-1", {"duration_s": 2})
-            self.manager.record_stage_memory("optimize", "session-2", {"status": "failed"})
-            self.manager.record_stage_memory("diagnose", "session-1", {})
-        self.assertEqual(agent.call_count, 2)
-        self.assertEqual(len(self.checks.load_experience(self.output)), 2)
-        rows = self.checks.load_stage_experience(self.output, "diagnose")
-        self.assertEqual([row["session_id"] for row in rows], ["session-1"])
-        self.assertEqual(rows[0]["duration_s"], 2)
+            for stage in self.checks.PREPARATION_MEMORY_STAGES:
+                self.manager.record_stage_evidence(stage, stage + "-session", {"status": "completed"})
+            self.assertEqual(agent.call_count, 0)
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+        self.assertEqual(agent.call_count, 1)
+        self.assertEqual(len(self._rows()), 1)
+        self.assertEqual(len(self._rows()[0]["sources"]), 4)
+        self.assertEqual(self._rows()[0]["type"], "prepare")
+        state = json.loads((self.output / "memory-batches/prepare-prepare.json").read_text())
+        self.assertEqual(state["state"], "available")
 
-    def test_stage_dependencies_preserve_full_history_and_order(self):
-        """Retain all same-stage and upstream attempts in their original order."""
-        preparation = ["prepare_model_analysis", "prepare_model_integration",
-                       "prepare_single_device_check", "prepare_distributed_check"]
-        expected = {
-            "prepare_model_analysis": {preparation[0]},
-            "prepare_model_integration": set(preparation[:2]),
-            "prepare_single_device_check": set(preparation[:3]),
-            "prepare_distributed_check": set(preparation),
-            "baseline_repair": {*preparation, "baseline", "baseline_repair"},
-            "diagnose": {*preparation, "baseline", "baseline_repair", "train", "val", "diagnose"},
-            "optimize": {*preparation, "baseline", "baseline_repair", "train", "val", "diagnose", "optimize"},
-            "experience": {*preparation, "baseline", "baseline_repair", "train", "val",
-                           "diagnose", "optimize", "experience"},
-            "train": {"train"},
-            "custom_stage": {"custom_stage"},
-        }
-        stages = [*preparation, "baseline", "baseline_repair", "train", "val", "diagnose", "optimize",
-                  "experience", "attempt", "custom_stage", "unrelated"]
-        memories = [{"stage": stage, "status": status, "session_id": f"{stage}-{status}"}
-                    for stage in stages for status in ("failed", "completed")]
-        for stage, allowed in expected.items():
-            with self.subTest(stage=stage):
-                wanted = [record for record in memories if record["stage"] in allowed]
-                actual = self.checks.select_stage_experience(memories, stage)
-                self.assertEqual(actual, wanted, f"stage={stage}: expected={wanted}, got={actual}")
-                self.assertEqual(len(actual), len(allowed) * 2)
-                self.assertTrue(all(left is right for left, right in zip(actual, wanted)))
-                with patch.object(self.checks, "load_experience", return_value=memories):
-                    self.assertEqual(self.checks.load_stage_experience(self.output, stage), wanted)
-        self.assertEqual(self.checks.select_stage_experience([], "optimize"), [])
-
-    def test_extractor_receives_upstream_preparation_memory(self):
-        """Extraction and stage invocation share the same dependency selector."""
+    def test_each_attempt_is_one_memory_including_rejected_attempts(self):
+        """Each terminal attempt creates one record rather than one per stage."""
         with patch.object(self.experience, "run_agent", side_effect=self._extract) as agent:
-            self.manager.record_stage_memory("prepare_model_analysis", "analysis-session", {"status": "failed"})
-            self.manager.record_stage_memory("prepare_model_integration", "integration-session", {})
-        received = agent.call_args.kwargs["variables"]["experience"]["short_term"]
-        self.assertEqual([record["stage"] for record in received], ["prepare_model_analysis"])
-        self.assertEqual(received[0]["status"], "failed")
-        rows = self.checks.load_stage_experience(self.output, "prepare_model_integration")
-        self.assertEqual([record["stage"] for record in rows],
-                         ["prepare_model_analysis", "prepare_model_integration"])
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+            for index, status in enumerate(("promoted", "rejected_filter", "no_change", "failed")):
+                attempt = f"attempt-{index}"
+                for stage in ("train", "diagnose", "optimize", "val"):
+                    self.manager.record_stage_evidence(stage, None, {
+                        "status": "completed", "attempt_id": attempt, "evaluation_id": f"{attempt}:{stage}",
+                    })
+                self.manager.summarize({"attempt_id": attempt, "status": status}, "")
+        self.assertEqual(agent.call_count, 5)
+        self.assertEqual([row["type"] for row in self._rows()], ["prepare"] + ["attempt"] * 4)
+        self.assertEqual(self._rows()[-1]["status"], "failed")
+        self.assertEqual(len(self._rows()[-1]["sources"]), 4)
 
-    def test_failed_extraction_restores_history(self):
-        """Invalid Agent output cannot leave the existing memory corrupted."""
-        original = json.loads(self.manager.path.read_text())
+    def test_failed_extraction_can_retry_frozen_input_once(self):
+        """Unsuccessful extraction preserves history and retry uses the frozen sources."""
+        self.manager.record_stage_evidence("prepare_model_analysis", "first", {"status": "failed"})
+        with patch.object(self.experience, "run_agent", return_value=(1, "failed")):
+            self.manager.summarize_batch("prepare", {"status": "failed"})
+        self.assertEqual(self._rows(), [])
+        self.manager.record_stage_evidence("prepare_model_analysis", "later", {"status": "completed"})
+        with patch.object(self.experience, "run_agent", side_effect=self._extract) as agent:
+            self.manager.retry_pending()
+            self.manager.retry_pending()
+        self.assertEqual(agent.call_count, 1)
+        self.assertEqual([row["session_id"] for row in self._rows()[0]["sources"]], ["first"])
+        self.assertEqual(self._rows()[0]["status"], "failed")
 
-        def corrupt(*args, **kwargs):
-            self.manager.path.write_text("invalid JSON")
+    def test_candidate_metadata_is_rejected_without_overwriting_history(self):
+        """Agent-supplied identity fields are forbidden and existing memory remains valid."""
+        with patch.object(self.experience, "run_agent", side_effect=self._extract):
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+        original = self.manager.path.read_bytes()
+
+        def corrupt(workspace, prompt, **options):
+            self._extract(workspace, prompt, **options)
+            path = Path(json.loads(prompt)["candidate_path"])
+            candidate = json.loads(path.read_text())
+            candidate["status"] = "promoted"
+            path.write_text(json.dumps(candidate))
             return 0, ""
 
         with patch.object(self.experience, "run_agent", side_effect=corrupt):
-            with self.assertRaises(ValueError):
-                self.manager.record_stage_memory("diagnose", "session-1", {})
-        self.assertEqual(json.loads(self.manager.path.read_text()), original)
+            self.manager.summarize_batch("attempt", {"attempt_id": "attempt-0", "status": "failed"})
+        self.assertEqual(self.manager.path.read_bytes(), original)
+        self.assertEqual(len(self._rows()), 1)
 
-    def test_legacy_migration_preserves_evaluations(self):
-        """Old attempt history survives the first new stage append."""
+    def test_atomic_commit_failure_keeps_history_and_can_retry(self):
+        """A failed final replace cannot lose earlier successful memories."""
+        original_write = self.experience.write_readable_json
+
+        def failing_write(path, value):
+            if path == self.manager.path and value.get("memories"):
+                raise OSError("write failed")
+            original_write(path, value)
+
+        with patch.object(self.experience, "run_agent", side_effect=self._extract):
+            with patch.object(self.experience, "write_readable_json", side_effect=failing_write):
+                self.manager.summarize_batch("prepare", {"status": "completed"})
+            self.assertEqual(self._rows(), [])
+            self.manager.retry_pending()
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_missing_commit_acknowledgement_is_reconciled(self):
+        """Recovery repairs the batch status after successful publication."""
+        with patch.object(self.experience, "run_agent", side_effect=self._extract):
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+        path = self.output / "memory-batches/prepare-prepare.json"
+        state = json.loads(path.read_text())
+        state["state"] = "pending"
+        path.write_text(json.dumps(state))
+        with patch.object(self.experience, "run_agent") as agent:
+            self.manager.retry_pending()
+        agent.assert_not_called()
+        self.assertEqual(json.loads(path.read_text())["state"], "available")
+
+    def test_full_history_loading_and_prepare_artifact_boundary(self):
+        """Search gets all completed history, preparation uses artifacts, repair excludes attempts."""
+        with patch.object(self.experience, "run_agent", side_effect=self._extract):
+            for kind, event in [
+                ("prepare", {"status": "failed"}),
+                ("repair", {"attempt_id": "repair-0", "status": "failed"}),
+                ("attempt", {"attempt_id": "attempt-0", "status": "promoted"}),
+                ("attempt", {"attempt_id": "attempt-1", "status": "rejected_gate"}),
+            ]:
+                self.manager.summarize_batch(kind, event)
+        history = self._rows()
+        self.assertEqual(self.checks.load_stage_experience(self.output, "prepare_model_analysis"), [])
+        self.assertEqual(self.checks.load_stage_experience(self.output, "baseline_repair"), history[:2])
+        for stage in ("diagnose", "optimize", "experience"):
+            self.assertEqual(self.checks.load_stage_experience(self.output, stage), history)
+
+    def test_legacy_attempt_and_stage_records_are_preserved(self):
+        """Legacy records are carried forward without manufacturing aggregate knowledge."""
         legacy = [{"run_id": "old-run", "attempt_id": "attempt-0", "status": "promoted",
                    "experience_session_id": "old-session", "evaluations": {"candidate": "eval-old"},
-                   "evidence": {"report": "old-report.json"}, "experience": "Keep the measured result"}]
+                   "evidence": {"report": "old.json"}, "experience": "Original experience"}]
         self.manager.path.write_text(json.dumps(legacy))
         with patch.object(self.experience, "run_agent", side_effect=self._extract):
-            self.manager.record_stage_memory("diagnose", "new-session", {})
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+        history = self._rows()
+        self.assertEqual(history[0]["stage"], "attempt")
+        self.assertNotIn("memory_id", history[0])
+        self.assertEqual(history[0]["experience"], "Original experience")
+        self.assertEqual(history[0]["evidence"]["evaluations"], {"candidate": "eval-old"})
+        self.assertEqual(history[1]["type"], "prepare")
         document = json.loads(self.manager.path.read_text())
-        self.assertEqual(document["memories"][0]["stage"], "attempt")
-        self.assertEqual(document["memories"][0]["experience"], legacy[0]["experience"])
-        self.assertEqual(document["memories"][0]["evidence"]["evaluations"], legacy[0]["evaluations"])
-        self.assertEqual(document["context"]["environment"], "unknown")
+        self.assertEqual(document["schema_version"], 2)
+        self.assertEqual(self.checks.load_stage_experience(self.output, "optimize"), history)
 
-    def test_preparation_memories_receive_run_identity(self):
-        """Preparation memories created before Co-RSI Run creation are bound later."""
-        manager = self.experience.ExperienceManager(None, self.output)
+    def test_batch_and_legacy_records_archive_and_supply_long_term_sources(self):
+        """The long-term store accepts v2 batches and retains stable batch provenance."""
         with patch.object(self.experience, "run_agent", side_effect=self._extract):
-            manager.record_stage_memory("prepare_model_analysis", "prepare-session", {"duration_s": 1})
-        self.experience.ExperienceManager.bind_run_id(self.output, "run-bound")
-        document = json.loads(manager.path.read_text())
-        self.assertEqual(document["memories"][0]["run_id"], "run-bound")
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+        store = self.experience.LongTermMemory(self.output / "long-term")
+        archived = store.archive_experiment(self.manager.path)
+        document = json.loads(Path(archived["snapshot"]).read_text())
+        sources = store.source_record_ids(document, archived["experiment_id"])
+        self.assertEqual(len(sources), 1)
+        self.assertIn(":batch:", next(iter(sources)))
+        self.assertEqual(len(document["memories"]), 1)
 
-    def test_prompt_preserves_goal_protocol(self):
-        """Migrated prompts retain the current native Goal and output protocol."""
-        goal, prompt, outputs = self.prompts.render_prompt(
-            user="", role="performance_experience", context="stage evidence", workspace=self.output,
-            archive=self.output / "chat/experience/session-1", variables={"experience": []})
-        self.assertTrue(goal)
-        self.assertIn("Goal", goal)
-        self.assertEqual(outputs[0].checks, ("experience_history",))
-        self.assertIn("memories", outputs[0].description)
-        self.assertTrue(hasattr(self.agent, "CodexSession"))
+    def test_feedback_uses_actually_injected_memory_context(self):
+        """Do not replace stage-time references with a later retrieval."""
+        chat = self.output / "chat/diagnose/business-session"
+        chat.mkdir(parents=True)
+        lesson = {"id": "used-lesson", "version": 3}
+        (chat / "memory-context.json").write_text(json.dumps({"long_term": [lesson]}))
+        self.manager.record_stage_evidence("diagnose", "business-session",
+                                          {"attempt_id": "attempt-0", "status": "completed"})
+        with patch.object(self.experience, "run_agent", side_effect=self._extract) as agent:
+            self.manager.summarize_batch("attempt", {"attempt_id": "attempt-0", "status": "failed"})
+        context = agent.call_args.kwargs["variables"]["experience"]
+        self.assertEqual(context["long_term"], [lesson])
 
-    def test_all_role_templates_render_with_stage_history(self):
-        """All preparation and performance roles retain the current prompt protocol."""
+    def test_goal_protocol_and_candidate_schema(self):
+        """All roles render with the native Goal protocol and batch candidates are checked."""
         for path in (ROOT / "prompts").glob("*.md"):
-            if path.stem in ("common", "long_term_experience"):
+            if path.stem == "common":
                 continue
             with self.subTest(role=path.stem):
                 goal, prompt, outputs = self.prompts.render_prompt(
                     user="", role=path.stem, context="current evidence", workspace=self.output,
                     archive=self.output / "chat" / path.stem / "session",
-                    variables={"experience": [{"stage": "diagnose", "experience": "history-marker"}],
-                               "OPTIMIZATION_POLICY": "Use the current task policy."})
+                    variables={"experience": {"short_term": [], "long_term": []},
+                               "OPTIMIZATION_POLICY": "Current policy"})
                 self.assertTrue(goal)
-                self.assertIn("history-marker", prompt)
-                self.assertIsInstance(outputs, list)
-
-    def test_agent_cannot_change_program_owned_metadata(self):
-        """Stage identity changes are rejected and the original history is restored."""
-        original = json.loads(self.manager.path.read_text())
-
-        def change_stage(workspace, prompt, **options):
-            self._extract(workspace, prompt, **options)
-            document = json.loads(self.manager.path.read_text())
-            document["memories"][-1]["stage"] = "optimize"
-            self.manager.path.write_text(json.dumps(document))
-            return 0, ""
-
-        with patch.object(self.experience, "run_agent", side_effect=change_stage):
-            with self.assertRaisesRegex(ValueError, "fixed stage metadata"):
-                self.manager.record_stage_memory("diagnose", "session-1", {})
-        self.assertEqual(json.loads(self.manager.path.read_text()), original)
+                self.assertTrue(prompt)
+        _, _, outputs = self.prompts.render_prompt(
+            user="", role="performance_experience", context="{}", workspace=self.output,
+            archive=self.output / "memory-extraction")
+        self.assertEqual(outputs[0].scope, "session")
+        self.assertEqual(outputs[0].checks, ("batch_knowledge",))
+        with self.assertRaises(ValueError):
+            self.checks.batch_knowledge(b'{"reference":"missing fields"}', self.output)
 
     def _runtime(self):
-        """Build a runtime wrapper with mocked operators and real progress logging."""
+        """Build a runtime with external operators mocked and real stage evidence."""
         runtime = object.__new__(self.runtime.PerformanceRuntime)
         runtime.runtime = Mock()
         runtime.progress = self.log.Progress(self.output)
-        runtime.experience = Mock()
-        runtime.experience.operator_session.return_value = "session-1"
+        runtime.experience = self.manager
         runtime.user_prompt = ""
         return runtime
 
-    def test_memory_failure_preserves_operator_outcome(self):
-        """Memory extraction cannot mask an operator exception or success."""
-        for fail in (False, True):
-            with self.subTest(stage_fails=fail):
-                original_error = ValueError("operator failed")
+    def test_agent_stages_keep_results_and_never_extract(self):
+        """Normal, failed and interrupted operators retain facts without memory Agent calls."""
+        for failure in (None, ValueError("operator failure"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__):
                 runtime = self._runtime()
-                runtime.runtime.call.side_effect = original_error if fail else None
+                runtime.runtime.call.side_effect = failure
                 runtime.runtime.call.return_value = {"snapshot_id": "candidate"}
-                runtime.experience.record_stage_memory.side_effect = ValueError("memory unavailable")
-                operator = types.SimpleNamespace(stage="optimize")
-                inputs = {"attempt": "attempt-0", "parent": "parent"}
-                if fail:
-                    with self.assertRaises(ValueError) as caught:
-                        runtime._run_agent(operator, inputs, "attempt-0:optimize")
-                    self.assertIs(caught.exception, original_error)
-                else:
-                    result = runtime._run_agent(operator, inputs, "attempt-0:optimize")
-                    self.assertEqual(result, {"snapshot_id": "candidate"})
+                with patch.object(self.manager, "operator_session", return_value="session-1"):
+                    with patch.object(self.experience, "run_agent") as extractor:
+                        operator = types.SimpleNamespace(stage="optimize")
+                        inputs = {"attempt": "attempt-0", "parent": "parent"}
+                        if failure:
+                            with self.assertRaises(type(failure)):
+                                runtime._run_agent(operator, inputs, "attempt-0:optimize")
+                        else:
+                            self.assertEqual(runtime._run_agent(operator, inputs, "attempt-0:optimize"),
+                                             {"snapshot_id": "candidate"})
+                extractor.assert_not_called()
+                self.assertEqual(self._rows(), [])
+        facts = json.loads((self.output / "memory-stages.json").read_text())
+        self.assertEqual(facts[-1]["status"], "stopped")
 
-    def test_diagnose_memory_accepts_diagnosis_report(self):
-        """DiagnosisReport is not a mapping and still records completed memory."""
-        runtime = self._runtime()
-        diagnosis = types.SimpleNamespace(parent_snapshot_id="parent", summary="diagnosis")
-        runtime.runtime.call.return_value = diagnosis
-        operator = types.SimpleNamespace(stage="diagnose")
-        inputs = {"attempt": "attempt-0", "parent": "parent"}
-        result = runtime._run_agent(operator, inputs, "attempt-0:diagnose")
-        self.assertIs(result, diagnosis)
-        call = runtime.experience.record_stage_memory.call_args
-        self.assertEqual(call.args[:2], ("diagnose", "session-1"))
-        fields = call.args[2]
-        self.assertEqual(fields["status"], "completed")
-        self.assertEqual(fields["attempt_id"], "attempt-0")
-        self.assertEqual(fields["parent_id"], "parent")
-        self.assertIsNone(fields["candidate_id"])
-
-    def test_evaluation_memory_uses_null_session_and_evaluation_identity(self):
-        """Pure evaluation memory retains the formal report identity."""
+    def test_evaluation_keeps_formal_report_without_extraction(self):
+        """Evaluation facts and persisted reports feed the eventual batch."""
         runtime = self._runtime()
         report = {"evaluation_id": "attempt-0:candidate-val", "snapshot_id": "candidate",
                   "metrics": {"mfu_percent": 30}, "complete": True, "valid": 1, "planned": 1}
-        runtime._record_evaluation_memory("val", report, {"duration_s": 2},
-                                          attempt_id="attempt-0", parent_id="parent")
-        call = runtime.experience.record_stage_memory.call_args
-        self.assertEqual(call.args[:2], ("val", None))
-        self.assertEqual(call.args[2]["evaluation_id"], report["evaluation_id"])
-        self.assertEqual(call.args[2]["candidate_id"], "candidate")
+        with patch.object(self.experience, "run_agent") as extractor:
+            runtime._record_evaluation_memory("val", report, {"duration_s": 2},
+                                             attempt_id="attempt-0", parent_id="parent")
+        extractor.assert_not_called()
+        self.assertEqual(self._rows(), [])
+        facts = json.loads((self.output / "memory-stages.json").read_text())
+        self.assertIsNone(facts[0]["session_id"])
+        self.assertEqual(json.loads(Path(facts[0]["evidence"]["report"]).read_text()), report)
 
-    def test_filtered_and_successful_baseline_repairs_keep_correct_status(self):
-        """Baseline filter rejection and successful mutation have distinct memory status."""
-        for accepted in (False, True):
-            with self.subTest(accepted=accepted):
-                runtime = self._runtime()
-                runtime.runtime.call.side_effect = [
-                    {"snapshot_id": "candidate"}, types.SimpleNamespace(accepted=accepted, reason="filter result")]
-                with patch.object(self.runtime, "evaluation_fields", return_value={"execution_id": None}):
-                    with patch.object(self.runtime, "evaluation_failure", return_value="failed"):
-                        result = runtime._repair_baseline(
-                            "repair-0", {"snapshot_id": "parent", "evaluation_id": "baseline"}, None)
-                fields = runtime.experience.record_stage_memory.call_args.args[2]
-                self.assertEqual(fields["status"], "completed" if accepted else "failed")
-                self.assertEqual(result, "candidate" if accepted else None)
-
-    def test_rejected_repair_memory_is_failed(self):
-        """Repair status survives context exit and repair IDs can be logged."""
-        runtime = self._runtime()
-        runtime.runtime.call.return_value = {"snapshot_id": None}
-        with patch.object(self.runtime, "evaluation_fields", return_value={"execution_id": None}):
-            with patch.object(self.runtime, "evaluation_failure", return_value="failed"):
-                result = runtime._repair_baseline(
-                    "repair-0", {"snapshot_id": "parent", "evaluation_id": "baseline"}, None)
-        self.assertIsNone(result)
-        fields = runtime.experience.record_stage_memory.call_args.args[2]
-        self.assertEqual(fields["status"], "failed")
-        self.assertEqual(self.log.attempt_number("repair-0"), 0)
+    def test_binding_run_does_not_change_stable_batch_identity(self):
+        """Prepare can be summarized before Run creation and bound afterwards."""
+        manager = self.experience.ExperienceManager(None, self.output)
+        with patch.object(self.experience, "run_agent", side_effect=self._extract):
+            manager.summarize_batch("prepare", {"status": "completed"})
+        memory_id = self._rows()[0]["memory_id"]
+        self.experience.ExperienceManager.bind_run_id(self.output, "new-run")
+        self.assertEqual(self._rows()[0]["run_id"], "new-run")
+        self.assertEqual(self._rows()[0]["memory_id"], memory_id)
 
 
 if __name__ == "__main__":

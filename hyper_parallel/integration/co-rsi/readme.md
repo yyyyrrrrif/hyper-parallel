@@ -74,9 +74,11 @@ prepare s3中按照adapter协议生成满足特定输入进行不同功能的验
 
 复用了co rsi经验机制的一些流程，比如使用一些回调收集关键的id
 
-短期记忆保存在 `experience.json`，文件级上下文记录环境、模型和数据集。每个 stage 生成独立记忆，程序写入 stage、run/session ID、状态、时间、attempt、快照和评测关联字段；Agent 从对应 chat 和产物抽取参考、改动、预期、实际结果、经验、决策及局限。没有 Agent chat 的评测阶段由程序依据评测结果生成记忆。
+短期记忆保存在实验根目录的 `experience.json`（schema_version=2）。全部 prepare 结束后独立抽取一条，每个 attempt 终态后抽取一条，基线修复每个 repair 终态后抽取一条；阶段结束仅保存执行证据到 `memory-stages.json`，不调用抽取 Agent。原 experience 总结已并入 attempt。中断、失败和拒绝同样保留经验。
 
-调用每个 Agent stage 前，将当前实验中该 stage 的全部历史记忆及按显式阶段依赖筛选的上游记忆放入 common prompt。准备阶段继承前序准备结论，诊断和优化继承准备约束及相关评测、诊断记忆；具体依赖见 [经验记忆设计方案](experience-memory-design.md#使用方式)。若设置 `CO_RSI_MEMORY_DIR`，系统还会增量归档短期记忆，在实验结束时提炼跨实验经验，并按阶段、已知适用条件和当前问题检索，限制注入预算。长期记忆方案与实现边界见 [经验记忆设计方案](experience-memory-design.md#长期记忆设计与实现)。保留各记录的阶段、状态、版本和来源关联，使用时核对适用范围；记忆不能替代正式阶段产物和当前证据。
+准备阶段之间读取正式产物；搜索阶段加载已完成的 prepare、repair 和所有历史 attempt。批次抽取状态及冻结输入保存在 `memory-batches/`，抽取会话归档在 `chat/memory_<type>/<session_id>/`。Agent 交付候选 `outputs/memory.json`，程序校验后原子追加；失败不影响业务结果，恢复时可调用 `ExperienceManager.retry_pending()` 补做。旧 stage 和旧 attempt 数组保持兼容来源，不伪造整体总结。
+
+设置 `CO_RSI_MEMORY_DIR` 后继续增量归档和实验结束时的长期提炼；长期经验按当前执行 stage 单独检索。详见 [记忆设计方案](experience-memory-design.md)。
 
 ## 输出目录结构
 

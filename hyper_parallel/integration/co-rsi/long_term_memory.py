@@ -46,6 +46,38 @@ SHORT_TERM_KNOWLEDGE_FIELDS = {
 }
 
 
+
+BATCH_METADATA_FIELDS = {
+    "memory_id", "type", "experiment_id", "run_id", "attempt_id", "status", "started_at", "duration_s",
+    "parent_id", "candidate_id", "result_summary", "sources", "evidence",
+}
+
+
+def validate_batch_memory(record: dict) -> None:
+    """Validate a batch record including its program-owned provenance."""
+    if not isinstance(record, dict) or set(record) != BATCH_METADATA_FIELDS | SHORT_TERM_KNOWLEDGE_FIELDS:
+        raise ValueError("Invalid batch memory fields")
+    for key in ("memory_id", "experiment_id", "status", *SHORT_TERM_KNOWLEDGE_FIELDS):
+        if not isinstance(record[key], str) or not record[key].strip():
+            raise ValueError(f"Invalid batch field: {key}")
+    if record["type"] not in ("prepare", "attempt", "repair"):
+        raise ValueError("Invalid batch type")
+    for key in ("run_id", "attempt_id", "parent_id", "candidate_id", "started_at"):
+        if record[key] is not None and not isinstance(record[key], str):
+            raise ValueError(f"Invalid batch field: {key}")
+    duration = record["duration_s"]
+    if duration is not None and (type(duration) not in (float, int) or not math.isfinite(duration) or duration < 0):
+        raise ValueError("Invalid batch duration")
+    if not isinstance(record["sources"], list) or not isinstance(record["evidence"], dict):
+        raise ValueError("Invalid batch sources or evidence")
+    for source in record["sources"]:
+        if not isinstance(source, dict) or not isinstance(source.get("stage"), str):
+            raise ValueError("Invalid batch stage source")
+    if record["type"] != "prepare":
+        prefix = "attempt" if record["type"] == "attempt" else "repair"
+        if not re.fullmatch(prefix + r"-[0-9]+", record["attempt_id"] or ""):
+            raise ValueError("Invalid batch iteration ID")
+
 def _reject_json_constant(value: str) -> None:
     """Reject non-standard JSON numeric constants such as NaN and Infinity."""
     raise ValueError(f"Invalid JSON constant: {value}")
@@ -218,7 +250,8 @@ class LongTermMemory:
                                             for part in safe_child.relative_to(root).parts)):
                             candidates.add(safe_child)
 
-        visit([memory.get("evidence", {}) for memory in document.get("memories", [])])
+        visit([{"evidence": memory.get("evidence", {}), "sources": memory.get("sources", [])}
+               for memory in document.get("memories", [])])
         archived = []
         copied = 0
         for path in sorted(candidates):
@@ -282,9 +315,11 @@ class LongTermMemory:
         source = experience_path.resolve()
         raw = source.read_bytes()
         document = _load_json(raw)
-        if (not isinstance(document, dict) or set(document) != {"context", "memories"}
+        if (not isinstance(document, dict) or set(document) not in ({"context", "memories"}, {"schema_version", "context", "memories"})
                 or not isinstance(document.get("context"), dict) or not isinstance(document.get("memories"), list)):
             raise ValueError(f"Invalid short-term experience document: {source}")
+        if document.get("schema_version", 1) not in (1, 2):
+            raise ValueError("Unsupported memory schema version")
         context = document["context"]
         if not {"environment", "model", "dataset"} <= context.keys():
             raise ValueError("Short-term experience context is incomplete")
@@ -292,6 +327,15 @@ class LongTermMemory:
             raise ValueError("Short-term experiment_id must be a string")
         identities = set()
         for memory in document["memories"]:
+            if isinstance(memory, dict) and "memory_id" in memory:
+                validate_batch_memory(memory)
+                if memory["experiment_id"] != context.get("experiment_id"):
+                    raise ValueError("Batch belongs to another experiment")
+                identity = ("batch", memory["memory_id"])
+                if identity in identities:
+                    raise ValueError("Duplicate batch identity")
+                identities.add(identity)
+                continue
             if (not isinstance(memory, dict)
                     or set(memory) != SHORT_TERM_METADATA_FIELDS | SHORT_TERM_KNOWLEDGE_FIELDS):
                 raise ValueError("Invalid stage memory in short-term experience document")
@@ -389,6 +433,10 @@ class LongTermMemory:
         """Build allowable source identifiers from program-owned stage metadata."""
         sources = set()
         for memory in document.get("memories", []):
+            if "memory_id" in memory:
+                sources.add(":".join(quote(value, safe="") for value in (
+                    experiment_id, "batch", memory["memory_id"])))
+                continue
             identity = str(memory.get("session_id") or memory.get("evaluation_id") or "unknown")
             fields = (
                 experiment_id,

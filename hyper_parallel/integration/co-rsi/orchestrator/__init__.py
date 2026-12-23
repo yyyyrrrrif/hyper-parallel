@@ -21,6 +21,7 @@ import shutil
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -139,12 +140,21 @@ class Orchestrator(DefaultOrchestrator):
 
     @staticmethod
     def attempt(policy, attempt, versions, history):
-        """执行一轮原生搜索，并将父快照和晋级结果写入进度日志。"""
-        with policy.progress.stage("attempt", attempt=attempt_number(attempt)) as result:
-            DefaultOrchestrator.attempt(policy, attempt, versions, history)
-            event = policy.terminal(attempt)
-            result.update(parent=(event.get("parent") or {}).get("snapshot_id"),
-                          accepted=event["status"] == "promoted", outcome=event["status"])
+        """Run an iteration and extract one memory after its final progress event."""
+        event = dict(attempt_id=attempt, status="stopped", reason="Iteration interrupted")
+        outcome = {}
+        try:
+            with policy.progress.stage("attempt", attempt=attempt_number(attempt)) as outcome:
+                DefaultOrchestrator.attempt(policy, attempt, versions, history)
+                event = policy.terminal(attempt) or event
+                outcome.update(parent=(event.get("parent") or {}).get("snapshot_id"),
+                               accepted=event["status"] == "promoted", outcome=event["status"])
+        except Exception as error:
+            event = dict(event, status="failed", reason=str(error))
+            raise
+        finally:
+            event.update(started_at=outcome.get("started_at"), duration_s=outcome.get("duration_s"))
+            policy.experience.summarize(event, policy.user_prompt)
 
 
 @dataclass(frozen=True)
@@ -162,11 +172,26 @@ class Preparation:
             source_root, self.progress.output / "source", symlinks=True,
             ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "hf_mfu_artifacts"),
         )
-        self._stage("prepare_model_analysis")
-        self._stage("prepare_model_integration")
-        self._stage(SINGLE_DEVICE)
-        self._stage(DISTRIBUTED)
-        return self.evaluation_settings()
+        status = "stopped"
+        reason = "Preparation interrupted"
+        started = time.monotonic()
+        started_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        try:
+            self._stage("prepare_model_analysis")
+            self._stage("prepare_model_integration")
+            self._stage(SINGLE_DEVICE)
+            self._stage(DISTRIBUTED)
+            evaluation = self.evaluation_settings()
+            status, reason = "completed", None
+            return evaluation
+        except Exception as error:
+            status, reason = "failed", str(error)
+            raise
+        finally:
+            ExperienceManager(None, self.progress.output).summarize_batch("prepare", dict(
+                status=status, reason=reason, started_at=started_at,
+                duration_s=round(time.monotonic() - started, 3),
+            ), self.user_prompt)
 
     def evaluation_settings(self) -> dict:
         """正式评测沿用分布式对齐阶段的设备数和分配器配置。"""
@@ -194,29 +219,30 @@ class Preparation:
             raise TimeoutError(f"Time budget exhausted during {name}")
         session_id = str(uuid4())
         archive = output / "chat" / name / session_id
-        with self.progress.stage(name, session_id=session_id) as result:
-            exit_code, reason = run_agent(
-                output, prompt, archive=archive, role=name, user_prompt=self.user_prompt, timeout=remaining,
-                variables={"experience": prompt_memories(
-                    output, name, load_stage_experience(output, name), query=prompt,
-                )},
-            )
-            if exit_code:
-                result.update(status="failed", error=reason)
-            else:
-                result["artifact_dir"] = str(output / name)
+        result = {}
+        status = "stopped"
+        reason = "Stage interrupted"
         try:
-            ExperienceManager(None, output).record_stage_memory(
-                name, session_id, dict(
-                    status="failed" if exit_code else "completed",
-                    started_at=result.get("started_at"), duration_s=result.get("duration_s"),
-                    evidence={"artifacts": str(output / name)},
-                ), user_prompt=self.user_prompt,
-            )
+            with self.progress.stage(name, session_id=session_id) as result:
+                exit_code, reason = run_agent(
+                    output, prompt, archive=archive, role=name, user_prompt=self.user_prompt, timeout=remaining,
+                    variables={"experience": prompt_memories(
+                        output, name, load_stage_experience(output, name), query=prompt,
+                    )},
+                )
+                status = "failed" if exit_code else "completed"
+                if exit_code:
+                    result.update(status="failed", error=reason)
+                    raise ValueError(reason)
+                result["artifact_dir"] = str(output / name)
         except Exception as error:
-            self.progress.write(name, "memory_unavailable", session_id=session_id, error=str(error))
-        if exit_code:
-            raise ValueError(reason)
+            status, reason = "failed", str(error)
+            raise
+        finally:
+            ExperienceManager(None, output).record_stage_evidence(name, session_id, dict(
+                status=status, error=reason, started_at=result.get("started_at"),
+                duration_s=result.get("duration_s"), evidence={"artifacts": str(output / name)},
+            ))
 
 
 def load_record(directory: Path, name: str) -> dict:

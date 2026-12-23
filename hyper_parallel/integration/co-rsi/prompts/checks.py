@@ -27,7 +27,7 @@ from corsi.substrate.json_io import load_json_strict
 from corsi.substrate.storage._archive_storage import read_regular
 
 from config import PRECISION_RTOL, VAL_STEPS
-from long_term_memory import LongTermMemory
+from long_term_memory import LongTermMemory, validate_batch_memory
 from util import checked_type, json_object, require
 
 
@@ -144,16 +144,6 @@ EXPERIENCE_METADATA_FIELDS = (
 PREPARATION_MEMORY_STAGES = (
     "prepare_model_analysis", "prepare_model_integration", "prepare_single_device_check", "prepare_distributed_check",
 )
-STAGE_MEMORY_DEPENDENCIES = {
-    "prepare_model_integration": PREPARATION_MEMORY_STAGES[:1],
-    "prepare_single_device_check": PREPARATION_MEMORY_STAGES[:2],
-    "prepare_distributed_check": PREPARATION_MEMORY_STAGES[:3],
-    "baseline_repair": (*PREPARATION_MEMORY_STAGES, "baseline"),
-    "diagnose": (*PREPARATION_MEMORY_STAGES, "baseline", "baseline_repair", "train", "val"),
-    "optimize": (*PREPARATION_MEMORY_STAGES, "baseline", "baseline_repair", "train", "val", "diagnose"),
-    "experience": (*PREPARATION_MEMORY_STAGES, "baseline", "baseline_repair", "train", "val", "diagnose", "optimize"),
-}
-
 
 def load_experience(output: Path) -> list[dict]:
     """从实验目录读取已校验的优化历史。"""
@@ -161,22 +151,17 @@ def load_experience(output: Path) -> list[dict]:
 
 
 def load_stage_experience(output: Path, stage: str) -> list[dict]:
-    """读取当前实验的同名阶段历史及显式依赖的上游记忆。"""
+    """读取当前执行阶段可使用的完整批次历史。"""
     return select_stage_experience(load_experience(output), stage)
 
 
 def select_stage_experience(memories: list[dict], stage: str) -> list[dict]:
-    """从已校验记忆中按依赖筛选，保留原始顺序、身份和失败记录。
-
-    Args:
-        memories: 当前实验中已通过校验的记忆。
-        stage: 消费记忆的阶段名称。
-
-    Returns:
-        全部同名历史及显式上游阶段记录；未配置依赖时只返回同名历史。
-    """
-    stages = {stage, *STAGE_MEMORY_DEPENDENCIES.get(stage, ())}
-    return [record for record in memories if record["stage"] in stages]
+    """Load full completed batch history, preserving legacy records and file order."""
+    if stage.startswith("prepare_"):
+        return []
+    if stage == "baseline_repair":
+        return [row for row in memories if row.get("type", row.get("stage")) not in ("attempt", "experience")]
+    return list(memories)
 
 
 def experience_history(content: bytes, workspace: Path) -> list[dict]:
@@ -196,7 +181,9 @@ def experience_history(content: bytes, workspace: Path) -> list[dict]:
         ]
     else:
         document = checked_type(document, dict, "experience document")
-        require(document.keys() == {"context", "memories"}, "Unexpected experience document fields")
+        require(set(document) in ({"context", "memories"}, {"schema_version", "context", "memories"}),
+                "Unexpected experience document fields")
+        require(document.get("schema_version", 1) in (1, 2), "Unsupported memory schema version")
         context = checked_type(document.get("context"), dict, "experience context")
         require({"environment", "model", "dataset"} <= context.keys(), "Missing experiment context fields")
         for key in ("environment", "model", "dataset"):
@@ -205,6 +192,14 @@ def experience_history(content: bytes, workspace: Path) -> list[dict]:
     identities = set()
     for record in records:
         checked_type(record, dict, "experience record")
+        if "memory_id" in record:
+            validate_batch_memory(record)
+            require(record["experiment_id"] == document["context"].get("experiment_id"),
+                    "Batch belongs to another experiment")
+            identity = ("batch", record["memory_id"])
+            require(identity not in identities, f"Duplicate batch memory: {identity}")
+            identities.add(identity)
+            continue
         expected_fields = set(EXPERIENCE_METADATA_FIELDS + EXPERIENCE_FIELDS)
         require(record.keys() == expected_fields, "Unexpected experience memory fields")
         for key in ("stage", "status", *EXPERIENCE_FIELDS):
@@ -236,6 +231,14 @@ def experience_history(content: bytes, workspace: Path) -> list[dict]:
     return records
 
 
+def batch_knowledge(content: bytes, workspace: Path) -> None:
+    """Validate the knowledge-only candidate emitted by the batch extractor."""
+    record = checked_type(load_json_strict(content), dict, "batch knowledge")
+    require(set(record) == set(EXPERIENCE_FIELDS), "Unexpected batch knowledge fields")
+    for key, value in record.items():
+        require(isinstance(value, str) and bool(value.strip()), f"Invalid batch knowledge: {key}")
+
+
 def long_term_lessons(content: bytes, workspace: Path) -> None:
     """Validate the knowledge schema of extracted long-term candidates."""
     candidates = checked_type(load_json_strict(content), list, "long-term lesson candidates")
@@ -245,7 +248,7 @@ def long_term_lessons(content: bytes, workspace: Path) -> None:
 
 CHECKS = {check.__name__: check for check in (
     python_compile, layout_pass, parallel_config, hardware_info,
-    single_device, distributed_replay, experience_history, long_term_lessons,
+    single_device, distributed_replay, experience_history, long_term_lessons, batch_knowledge,
 )}
 
 

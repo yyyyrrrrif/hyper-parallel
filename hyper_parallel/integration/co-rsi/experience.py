@@ -30,9 +30,9 @@ from uuid import UUID, uuid4
 from corsi.substrate.storage._archive_storage import open_regular, read_regular
 
 from agent import run_agent
-from log import Progress, attempt_number, session_id
-from long_term_memory import LongTermMemory
-from prompts.checks import experience_history, load_experience, select_stage_experience
+from log import Progress, session_id
+from long_term_memory import LongTermMemory, validate_batch_memory
+from prompts.checks import EXPERIENCE_FIELDS, experience_history, select_stage_experience
 from prompts.adapter_protocol import AdapterOutput
 from util import json_object, passed, require, write_readable_json
 
@@ -64,7 +64,8 @@ class ExperienceManager:
         self.path = (output / "experience.json").resolve()
         if not self.path.exists():
             write_readable_json(self.path, dict(
-                context=dict(environment="unknown", model="unknown", dataset="unknown"), memories=[]
+                context=dict(experiment_id=str(uuid4()), environment="unknown", model="unknown", dataset="unknown"),
+                schema_version=2, memories=[]
             ))
 
     @staticmethod
@@ -90,7 +91,7 @@ class ExperienceManager:
             model=model,
             dataset="unknown: task input does not identify a dataset",
         )
-        write_readable_json(output / "experience.json", dict(context=context, memories=[]))
+        write_readable_json(output / "experience.json", dict(schema_version=2, context=context, memories=[]))
 
     @staticmethod
     def bind_run_id(output: Path, run_id: str) -> None:
@@ -114,64 +115,127 @@ class ExperienceManager:
                 document["context"][key] = value
         write_readable_json(path, document)
 
-    def record_stage_memory(self, stage: str, session: str | None, fields: dict, *, user_prompt: str = "") -> None:
-        """从阶段证据提取一条记忆，追加失败不影响阶段结果。"""
-        started = time.monotonic()
-        original = json.loads(self.path.read_text(encoding="utf-8"))
-        document = self._document()
-        memories = document["memories"]
-        evaluation_id = fields.get("evaluation_id")
-        if any(item["stage"] == stage and item["session_id"] == session
-               and item.get("evaluation_id") == evaluation_id for item in memories):
-            return
-        chat_path = fields.get("chat")
-        if "chat" not in fields and session is not None:
-            chat_path = str(self.output / "chat" / stage / session)
-        record = dict(
-            stage=stage, run_id=getattr(self.runtime, "run_id", None), session_id=session,
-            status=fields.get("status", "completed"),
-            started_at=fields.get("started_at") or datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            duration_s=fields.get("duration_s"), attempt_id=fields.get("attempt_id"),
-            parent_id=fields.get("parent_id"), candidate_id=fields.get("candidate_id"),
-            evaluation_id=fields.get("evaluation_id"), result_summary=fields.get("result_summary"),
-            evidence={**fields.get("evidence", {}), "chat": chat_path},
-        )
-        archive_session = session or str(uuid4())
-        archive = self.output / "chat" / "experience" / archive_session
-        record["evidence"]["memory_extraction_chat"] = str(archive)
-        received_memory = {}
-        if chat_path:
-            context_path = Path(chat_path) / "memory-context.json"
-            if context_path.is_file():
-                received_memory = json.loads(context_path.read_text(encoding="utf-8"))
-                record["evidence"]["memory_context"] = str(context_path)
-        prompt = json.dumps(dict(experience_file=str(self.path), record=record), ensure_ascii=False, indent=2)
+    def record_stage_evidence(self, stage: str, session: str | None, fields: dict) -> None:
+        """Persist stage execution facts without invoking an extraction Agent."""
         try:
-            exit_code, _ = run_agent(
+            path = self.output / "memory-stages.json"
+            rows = json.loads(path.read_text()) if path.is_file() else []
+            row = dict(fields, stage=stage, session_id=session, run_id=getattr(self.runtime, "run_id", None))
+            if "chat" not in row and session:
+                row["chat"] = str(self.output / "chat" / stage / session)
+            identity = (stage, session, row.get("evaluation_id"), row.get("attempt_id"))
+            rows = [item for item in rows if (
+                item["stage"], item.get("session_id"), item.get("evaluation_id"), item.get("attempt_id")
+            ) != identity]
+            write_readable_json(path, [*rows, row])
+        except Exception as error:
+            self.progress.write(stage, "evidence_unavailable", error=str(error))
+
+    def summarize_batch(self, kind: str, event: dict, user_prompt: str = "") -> None:
+        """Extract one validated batch summary; failures cannot change the business outcome."""
+        try:
+            self._summarize_batch(kind, event, user_prompt)
+        except Exception as error:
+            self.progress.write("memory_" + kind, "memory_unavailable", error=str(error),
+                                attempt_id=event.get("attempt_id"))
+
+    def _summarize_batch(self, kind: str, event: dict, user_prompt: str) -> None:
+        document = self._document()
+        attempt = event.get("attempt_id")
+        require(kind in ("prepare", "attempt", "repair"), "Unknown memory batch type")
+        if kind != "prepare":
+            prefix = "attempt" if kind == "attempt" else "repair"
+            require(re.fullmatch(prefix + r"-[0-9]+", attempt or "") is not None, "Invalid memory iteration")
+        experiment_id = document["context"].setdefault("experiment_id", str(uuid4()))
+        memory_id = f"{experiment_id}:{kind}:{attempt or 'prepare'}"
+        existing = next((row for row in document["memories"] if row.get("memory_id") == memory_id), None)
+        if existing is not None:
+            state_path = self.output / "memory-batches" / f"{kind}-{attempt or 'prepare'}.json"
+            if state_path.is_file():
+                state = json.loads(state_path.read_text())
+                state["state"] = "available"
+                write_readable_json(state_path, state)
+            return
+        pending_dir = self.output / "memory-batches"
+        pending_dir.mkdir(exist_ok=True)
+        state_path = pending_dir / f"{kind}-{attempt or 'prepare'}.json"
+        if state_path.exists():
+            state = json.loads(state_path.read_text())
+            if state["state"] == "available":
+                raise ValueError("Batch marked available but its memory is missing")
+            record = state["record"]
+        else:
+            facts_path = self.output / "memory-stages.json"
+            facts = json.loads(facts_path.read_text()) if facts_path.exists() else []
+            if kind == "prepare":
+                sources = [row for row in facts if row["stage"].startswith("prepare_")]
+            else:
+                sources = [row for row in facts if row.get("attempt_id") == attempt or
+                           (row["stage"] == "baseline" and row.get("attempt_id") is None)]
+            evidence = dict(event.get("evidence") or {})
+            evidence["stage_manifest"] = str(facts_path)
+            record = dict(
+                memory_id=memory_id, type=kind, experiment_id=experiment_id,
+                run_id=getattr(self.runtime, "run_id", None), attempt_id=attempt,
+                status=event.get("status", "unknown"), started_at=event.get("started_at"),
+                duration_s=event.get("duration_s"), parent_id=event.get("parent_id"),
+                candidate_id=event.get("candidate_id"), result_summary=event.get("reason"),
+                sources=sources, evidence=evidence,
+            )
+            state = dict(state="pending", record=record, session_id=str(uuid4()))
+        require(record["memory_id"] == memory_id and record["type"] == kind
+                and record["attempt_id"] == attempt, "Pending batch identity mismatch")
+        archive = self.output / "chat" / ("memory_" + kind) / state["session_id"]
+        record["evidence"]["batch_manifest"] = str(state_path)
+        state["state"] = "pending"
+        write_readable_json(state_path, state)
+        try:
+            received = []
+            for source in record["sources"]:
+                if source.get("chat"):
+                    context_path = Path(source["chat"]) / "memory-context.json"
+                    if context_path.is_file():
+                        context = json.loads(context_path.read_text())
+                        if isinstance(context, dict):
+                            for item in context.get("long_term", []):
+                                if item not in received:
+                                    received.append(item)
+            prompt = json.dumps(dict(record=record, candidate_path=str(archive / "outputs/memory.json")),
+                                ensure_ascii=False, indent=2)
+            stage = "baseline_repair" if kind == "repair" else kind
+            exit_code, reason = run_agent(
                 self.output, prompt, archive=archive, role="performance_experience", user_prompt=user_prompt,
-                archive_outputs=False, variables={"experience": {
-                    "short_term": select_stage_experience(memories, stage),
-                    "long_term": received_memory.get("long_term", [])
-                    if isinstance(received_memory, dict) else [],
+                timeout=300, variables={"experience": {
+                    "short_term": select_stage_experience(document["memories"], stage), "long_term": received,
                 }},
             )
-            if exit_code:
-                raise ValueError(f"Stage memory extraction failed: {stage}/{session}")
-            updated = self._document()
-            if fields.get("duration_s") is None:
-                updated["memories"][-1]["duration_s"] = round(time.monotonic() - started, 3)
-                record["duration_s"] = updated["memories"][-1]["duration_s"]
-            require(updated["context"] == document["context"], "Stage memory extractor changed experiment context")
-            require(len(updated["memories"]) == len(memories) + 1, "Stage memory extractor must append one record")
-            require(updated["memories"][:-1] == memories, "Stage memory extractor changed existing history")
-            current = updated["memories"][-1]
-            require(all(current.get(key) == value for key, value in record.items()),
-                    "Stage memory extractor changed fixed stage metadata")
+            require(exit_code == 0, f"Batch extraction failed: {reason}")
+            knowledge = json_object((archive / "outputs/memory.json").read_bytes())
+            require(set(knowledge) == set(EXPERIENCE_FIELDS), "Unexpected batch knowledge fields")
+            current = dict(record, **knowledge)
+            validate_batch_memory(current)
+            require(json.loads(self.path.read_text()) == document, "Memory history changed during extraction")
+            updated = dict(document, memories=[*document["memories"], current])
+            experience_history(json.dumps(updated).encode(), self.output)
             write_readable_json(self.path, updated)
+            state["state"] = "available"
+            write_readable_json(state_path, state)
+            self.progress.write("memory_" + kind, "available", memory_id=memory_id)
             self._archive_long_term()
         except BaseException:
-            write_readable_json(self.path, original)
+            state["state"] = "unavailable"
+            write_readable_json(state_path, state)
             raise
+
+    def retry_pending(self, user_prompt: str = "") -> None:
+        """Retry frozen unavailable batches without regenerating execution facts."""
+        for path in sorted((self.output / "memory-batches").glob("*.json")):
+            try:
+                state = json.loads(path.read_text())
+                record = state["record"]
+                self.summarize_batch(record["type"], record, user_prompt)
+            except Exception as error:
+                self.progress.write("memory_recovery", "memory_unavailable", path=str(path), error=str(error))
 
     def _archive_long_term(self) -> None:
         """Best-effort sync of a validated short-term snapshot to durable storage."""
@@ -226,18 +290,16 @@ class ExperienceManager:
             print(f"Long-term experience unavailable: {error}", flush=True)
 
     def _document(self) -> dict:
-        """读取新格式文档，并在内存中兼容旧 attempt 数组。"""
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            migrated = dict(
-                context=dict(environment="unknown", model="unknown", dataset="unknown"),
-                memories=experience_history(json.dumps(raw).encode(), self.output),
-            )
-            write_readable_json(self.path, migrated)
-            return migrated
-        context = raw.get("context", {})
+        """Normalize legacy history without inventing aggregate knowledge."""
+        raw = json.loads(self.path.read_text())
         memories = experience_history(json.dumps(raw).encode(), self.output)
-        return dict(context=context, memories=memories)
+        context = raw["context"] if isinstance(raw, dict) else dict(
+            environment="unknown", model="unknown", dataset="unknown")
+        context.setdefault("experiment_id", str(uuid4()))
+        document = dict(schema_version=2, context=context, memories=memories)
+        if document != raw:
+            write_readable_json(self.path, document)
+        return document
 
     def record(self, event):
         """父版本 Val 直接复用，将其评测 ID 交给框架一起归档。"""
@@ -246,33 +308,19 @@ class ExperienceManager:
         self.runtime.record_experience(event, parent_val_evaluation=parent_val)
 
     def summarize(self, event: dict, user_prompt: str) -> None:
-        """让反思 Agent 追加本轮经验；交付失败不改变正式评测和晋级结果。"""
+        """Summarize a terminal attempt once, including archived framework evidence."""
         attempt = event["attempt_id"]
-        number = attempt_number(attempt)
+        evidence = {"attempt": str(self.output / "run" / "experience" / f"{attempt}-input.json")}
+        parent = (event.get("parent") or {}).get("snapshot_id")
+        candidate = (event.get("candidate") or {}).get("snapshot_id")
         try:
-            existing = next((row for row in load_experience(self.output)
-                             if row["stage"] == "experience" and row["run_id"] == self.runtime.run_id
-                             and row["attempt_id"] == attempt), None)
-            if existing:
-                self.progress.write("experience", "reused", attempt=number, session_id=existing["session_id"])
-                return
             inputs = self.collect_inputs(event)
-            session = str(uuid4())
-            self.record_stage_memory(
-                "experience", session, dict(
-                    status="completed", attempt_id=attempt, parent_id=inputs.parent_id,
-                    candidate_id=inputs.candidate_id, result_summary=inputs.reason,
-                    chat=str(self.output / "chat" / "experience" / session),
-                    evidence={"attempt": str(self.output / "run" / "experience" / f"{attempt}-input.json"),
-                              "diagnose_session_id": inputs.diagnose_session_id,
-                              "optimize_session_id": inputs.optimize_session_id,
-                              "evaluations": inputs.evaluations},
-                ), user_prompt=user_prompt,
-            )
-            self.progress.write("experience", "completed", attempt=number, session_id=session)
-        except Exception as error:
-            self.progress.write("experience", "unavailable", attempt=number, error=str(error))
-            print(f"Experience unavailable for {attempt}: {error}", flush=True)
+            evidence.update(self.resolve_evidence(inputs))
+            evidence["evaluations"] = inputs.evaluations
+        except (OSError, ValueError, KeyError, TypeError):
+            evidence["framework_evidence"] = "unavailable; see stage manifest"
+        self.summarize_batch("attempt", dict(event, parent_id=parent, candidate_id=candidate,
+                                             evidence=evidence), user_prompt)
 
     def collect_inputs(self, event: dict) -> ExperienceInput:
         """按框架记录的实际评测 ID 查询执行，覆盖复用的 Train 和父版本 Val。"""
