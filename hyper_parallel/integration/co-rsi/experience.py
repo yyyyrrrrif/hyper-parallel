@@ -205,7 +205,7 @@ class ExperienceManager:
             stage = "baseline_repair" if kind == "repair" else kind
             exit_code, reason = run_agent(
                 self.output, prompt, archive=archive, role="performance_experience", user_prompt=user_prompt,
-                timeout=300, variables={"experience": {
+                timeout=600, variables={"experience": {
                     "short_term": select_stage_experience(document["memories"], stage), "long_term": received,
                 }},
             )
@@ -273,7 +273,7 @@ class ExperienceManager:
             }, ensure_ascii=False, indent=2)
             exit_code, reason = run_agent(
                 self.output, prompt, archive=archive, role="long_term_experience", user_prompt=user_prompt,
-                timeout=300, variables={"experience": []},
+                timeout=600, variables={"experience": []},
             )
             if exit_code:
                 raise ValueError(f"Long-term experience extraction failed: {reason}")
