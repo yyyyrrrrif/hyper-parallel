@@ -206,6 +206,39 @@ class LongTermMemoryTest(unittest.TestCase):
         self.assertEqual(retrieved[0]["condition_match"], "unverified")
         self.assertEqual(retrieved[0]["unverified_conditions"], ["environment.software.torch"])
 
+    def test_model_name_and_scale_mismatches_are_kept_as_transferable(self):
+        lesson = _lesson("experiment-a", conditions={
+            "model.family": "smollm", "model.name": "SmolLM2-360M",
+            "model.parameter_scale.parameters": 360000000,
+        })
+        self.publish("experiment-a", lesson)
+
+        retrieved = self.store.retrieve("optimize", {"model": {
+            "family": "smollm", "name": "SmolLM2-1.7B", "parameter_scale": {"parameters": 1700000000},
+        }})
+
+        self.assertEqual(len(retrieved), 1)
+        self.assertEqual(retrieved[0]["condition_match"], "transferable")
+        self.assertEqual([item["path"] for item in retrieved[0]["condition_mismatches"]], [
+            "model.name", "model.parameter_scale.parameters",
+        ])
+        self.assertEqual(retrieved[0]["condition_mismatches"][0]["expected"], "SmolLM2-360M")
+
+    def test_hard_model_family_and_hardware_conflicts_still_filter(self):
+        lesson = _lesson("experiment-a", conditions={
+            "model.family": "smollm", "environment.hardware.device": "H100",
+            "model.name": "SmolLM2-360M",
+        })
+        self.publish("experiment-a", lesson)
+
+        different_family = self.store.retrieve("optimize", {"model": {"family": "llama", "name": "Llama-1B"},
+                                                            "environment": {"hardware": {"device": "H100"}}})
+        different_hardware = self.store.retrieve("optimize", {"model": {"family": "smollm"},
+                                                              "environment": {"hardware": {"device": "A100"}}})
+
+        self.assertEqual(different_family, [])
+        self.assertEqual(different_hardware, [])
+
     def test_retrieval_omits_lessons_without_a_valid_source_snapshot(self):
         self.publish("experiment-a", _lesson("experiment-a"))
         lesson = json.loads((self.root / "memory" / "knowledge.json").read_text(encoding="utf-8"))["lessons"][0]

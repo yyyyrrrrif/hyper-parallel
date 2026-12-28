@@ -37,6 +37,17 @@ from prompts.adapter_protocol import AdapterOutput
 from util import json_object, passed, require, write_readable_json
 
 
+def _model_parameter_scale(model_name: str) -> dict | None:
+    """Parse an explicit M/B model-size suffix without guessing from model behavior."""
+    match = re.search(r"(?:^|[-_])([0-9]+(?:\.[0-9]+)?)([MB])(?:[-_]|$)", model_name, flags=re.IGNORECASE)
+    if match is None:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2).upper()
+    parameters = value * (1_000_000 if unit == "M" else 1_000_000_000)
+    return {"label": f"{match.group(1)}{unit}", "parameters": int(parameters)}
+
+
 @dataclass(frozen=True)
 class ExperienceInput:
     """以一次尝试为边界，关联运行状态和证据，不复制日志或 Profile。"""
@@ -77,14 +88,25 @@ class ExperienceManager:
                 packages[package] = version(package)
             except PackageNotFoundError:
                 packages[package] = "unknown"
-        model = dict(path=task.get("model_dir"), name=Path(task["model_dir"]).name)
+        model_name = Path(task["model_dir"]).name
+        model = dict(path=task.get("model_dir"), name=model_name, family=None, architecture=None, parameter_scale=None)
         model_config = Path(task["model_dir"]) / "config.json"
         if model_config.is_file():
             try:
                 config = json.loads(model_config.read_text(encoding="utf-8"))
-                model.update(model_type=config.get("model_type"), architectures=config.get("architectures"))
+                architectures = config.get("architectures")
+                model.update(
+                    model_type=config.get("model_type"), architectures=architectures,
+                    family=config.get("model_type"),
+                    architecture=architectures[0] if isinstance(architectures, list) and architectures else None,
+                    parameter_scale=_model_parameter_scale(model_name),
+                )
             except (OSError, json.JSONDecodeError):
                 model["config"] = "unavailable"
+        if not model.get("family"):
+            model["family"] = model.get("architecture") or model_name
+        if model["parameter_scale"] is None:
+            model["parameter_scale"] = _model_parameter_scale(model_name)
         context = dict(
             experiment_id=str(uuid4()),
             environment=dict(platform=platform.platform(), python=sys.version, packages=packages),
@@ -92,7 +114,6 @@ class ExperienceManager:
             dataset="unknown: task input does not identify a dataset",
         )
         write_readable_json(output / "experience.json", dict(schema_version=2, context=context, memories=[]))
-
     @staticmethod
     def bind_run_id(output: Path, run_id: str) -> None:
         """在 Co-RSI 创建 Run 后补齐准备阶段记忆的运行 ID。"""

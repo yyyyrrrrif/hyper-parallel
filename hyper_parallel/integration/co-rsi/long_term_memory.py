@@ -64,6 +64,12 @@ CATEGORIES = {
     "general": {"unclassified"},
 }
 LESSON_CURATION_TYPES = {"ADD", "ATTACH_EVIDENCE", "REFINE", "KEEP_SEPARATE", "NOOP"}
+# Model identity and hardware/software compatibility stay hard. Model aliases and scale
+# are advisory so a family-level lesson can transfer to a larger sibling model.
+TRANSFERABLE_CONDITION_PREFIXES = (
+    "model.name", "model.path", "model.parameter_scale", "model.parameter_count", "model.num_parameters",
+    "model.num_layers", "model.hidden_size", "model.intermediate_size", "workload.",
+)
 MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
 MAX_EVIDENCE_TOTAL_BYTES = 40 * 1024 * 1024
 MAX_RETRIEVAL_ITEMS = 8
@@ -177,6 +183,52 @@ def _known(value: object) -> bool:
         if not text or text.startswith(("unknown", "unavailable", "未知", "待核实", "不适用")):
             return False
     return True
+
+
+def _condition_is_transferable(path: str) -> bool:
+    """Return whether a condition mismatch can lower rank without excluding the lesson."""
+    return any(path == prefix or path.startswith(prefix + ".") or (prefix.endswith(".") and path.startswith(prefix))
+               for prefix in TRANSFERABLE_CONDITION_PREFIXES)
+
+
+def _condition_value(context: dict, dotted_path: str) -> object:
+    """Read one dotted condition path from a nested experiment context."""
+    value: object = context
+    for component in dotted_path.split("."):
+        if not isinstance(value, dict) or component not in value:
+            return None
+        value = value[component]
+    return value
+
+
+def _condition_match(conditions: dict, context: dict) -> dict:
+    """Separate hard conflicts from known-but-transferable condition differences."""
+    hard_matched = 0
+    transferable_matched = 0
+    mismatches = []
+    unverified = []
+    for key, expected in _flatten(conditions).items():
+        actual = _condition_value(context, key)
+        if not _known(expected) or not _known(actual):
+            unverified.append(key)
+            continue
+        if _canonical(actual) == _canonical(expected):
+            if _condition_is_transferable(key):
+                transferable_matched += 1
+            else:
+                hard_matched += 1
+            continue
+        if not _condition_is_transferable(key):
+            return {"compatible": False}
+        mismatches.append({"path": key, "expected": expected, "actual": actual})
+    if mismatches:
+        status = "transferable_unverified" if unverified else "transferable"
+    else:
+        status = "unverified" if unverified else "matched"
+    return {
+        "compatible": True, "status": status, "hard_matched": hard_matched,
+        "transferable_matched": transferable_matched, "mismatches": mismatches, "unverified": unverified,
+    }
 
 
 def _flatten(value: object, prefix: str = "") -> dict[str, object]:
@@ -1031,7 +1083,6 @@ class LongTermMemory:
 
     def retrieve(self, stage: Optional[str], context: dict, query: str = "") -> list[dict]:
         """Retrieve stage-compatible lessons whose known conditions do not conflict."""
-        current = _flatten(context)
         terms = _query_terms(query + " " + _canonical(context))
         ranked = []
         knowledge = self._load_knowledge()
@@ -1055,35 +1106,24 @@ class LongTermMemory:
                     available_batches.append(batch)
             if source_batches and not available_batches:
                 continue
-            conditions = _flatten(lesson.get("conditions", {}))
-            matched = 0
-            unverified = []
-            mismatch = False
-            for key, expected in conditions.items():
-                if not _known(expected):
-                    unverified.append(key)
-                    continue
-                actual = current.get(key)
-                if not _known(actual):
-                    unverified.append(key)
-                elif _canonical(actual) != _canonical(expected):
-                    mismatch = True
-                    break
-                else:
-                    matched += 1
-            if mismatch:
+            condition_match = _condition_match(lesson.get("conditions", {}), context)
+            if not condition_match["compatible"]:
                 continue
             body = " ".join(str(lesson.get(key, "")) for key in ("problem", "action", "mechanism", "observations"))
             overlap = len(terms & _query_terms(body))
-            score = (matched, -len(unverified), overlap, lesson.get("independent_experiment_count", 0),
+            score = (condition_match["hard_matched"], -len(condition_match["mismatches"]),
+                     condition_match["transferable_matched"], -len(condition_match["unverified"]), overlap,
+                     lesson.get("independent_experiment_count", 0),
                      len(lesson.get("source_record_ids", ())))
             item = {
                 "id": lesson["id"], "version": lesson["current_version"],
                 "category": lesson["category"], "subcategory": lesson["subcategory"],
                 "lifecycle_status": lesson["lifecycle_status"], "problem": lesson["problem"],
                 "applicable_stages": lesson["applicable_stages"], "conditions": lesson["conditions"],
-                "condition_match": "unverified" if unverified else "matched",
-                "unverified_conditions": unverified, "action": lesson["action"], "mechanism": lesson["mechanism"],
+                "condition_match": condition_match["status"],
+                "condition_mismatches": condition_match["mismatches"],
+                "unverified_conditions": condition_match["unverified"],
+                "action": lesson["action"], "mechanism": lesson["mechanism"],
                 "observations": lesson["observations"], "limitations": lesson["limitations"],
                 "sources": lesson.get("source_record_ids", []),
                 "source_snapshots": sorted({batch["snapshot_sha256"] for batch in available_batches}),

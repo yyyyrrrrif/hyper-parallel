@@ -325,6 +325,23 @@ class StageMemoryTest(unittest.TestCase):
         self.assertEqual(self._rows()[0]["run_id"], "new-run")
         self.assertEqual(self._rows()[0]["memory_id"], memory_id)
 
+    def test_model_context_exposes_family_architecture_and_explicit_size_suffix(self):
+        """Structured model fields let retrieval compare family independently from model size."""
+        model_dir = self.output / "SmolLM2-1.7B"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(json.dumps({
+            "model_type": "smollm", "architectures": ["SmolLM2ForCausalLM"],
+        }), encoding="utf-8")
+        experiment_output = self.output / "run-output"
+        experiment_output.mkdir()
+
+        self.experience.ExperienceManager.initialize(experiment_output, {"model_dir": str(model_dir)})
+        context = json.loads((experiment_output / "experience.json").read_text(encoding="utf-8"))["context"]
+
+        self.assertEqual(context["model"]["family"], "smollm")
+        self.assertEqual(context["model"]["architecture"], "SmolLM2ForCausalLM")
+        self.assertEqual(context["model"]["parameter_scale"], {"label": "1.7B", "parameters": 1700000000})
+
 
 if __name__ == "__main__":
     unittest.main()
