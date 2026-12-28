@@ -26,13 +26,44 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional, Union
 from urllib.parse import quote
 
 MEMORY_ENV = "CO_RSI_MEMORY_DIR"
 LESSON_FIELDS = (
     "problem", "applicable_stages", "conditions", "action", "mechanism", "observations", "limitations",
 )
+KNOWLEDGE_SCHEMA_VERSION = 1
+CATEGORY_SCHEMA_VERSION = 1
+CATEGORIES = {
+    "model_integration": {
+        "architecture_support", "model_wiring", "checkpoint_loading", "adapter_implementation",
+        "framework_compatibility",
+    },
+    "precision_validation": {
+        "numerical_mismatch", "distributed_consistency", "loss_gradient", "dtype_precision",
+        "replay_reproducibility",
+    },
+    "performance_optimization": {
+        "operator_fusion", "kernel_optimization", "compute_efficiency", "memory_capacity_oom",
+        "memory_bandwidth", "communication_efficiency", "communication_overlap", "runtime_configuration",
+        "profiling_measurement", "performance_regression",
+    },
+    "parallel_strategy": {
+        "data_parallel", "fsdp_hsdp", "tensor_parallel", "pipeline_parallel", "expert_parallel",
+        "context_parallel", "hybrid_layout", "mesh_topology", "load_balance",
+    },
+    "evaluation_infrastructure": {
+        "worker_failure", "device_failure", "communication_failure", "timeout_resource",
+        "dependency_environment", "evaluation_configuration", "benchmark_protocol", "report_integrity",
+    },
+    "orchestration_memory": {
+        "baseline_repair", "candidate_promotion", "retry_recovery", "time_budget", "memory_retrieval",
+        "memory_curation", "memory_feedback",
+    },
+    "general": {"unclassified"},
+}
+LESSON_CURATION_TYPES = {"ADD", "ATTACH_EVIDENCE", "REFINE", "KEEP_SEPARATE", "NOOP"}
 MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
 MAX_EVIDENCE_TOTAL_BYTES = 40 * 1024 * 1024
 MAX_RETRIEVAL_ITEMS = 8
@@ -83,7 +114,7 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
-def _load_json(content: str | bytes) -> object:
+def _load_json(content: Union[str, bytes]) -> object:
     """Parse standard JSON while rejecting non-finite numeric extensions."""
     return json.loads(content, parse_constant=_reject_json_constant)
 
@@ -173,7 +204,7 @@ def _query_terms(value: str) -> set[str]:
 class LongTermMemory:
     """Manage durable experiment snapshots and versioned cross-run lessons."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path) -> None:
         """Bind a long-term memory directory.
 
         Args:
@@ -182,8 +213,8 @@ class LongTermMemory:
         self.root = root.expanduser().resolve()
         self.experiments = self.root / "experiments"
         self.lessons = self.root / "lessons"
+        self.knowledge_path = self.root / "knowledge.json"
         self.experiments.mkdir(parents=True, exist_ok=True)
-        self.lessons.mkdir(parents=True, exist_ok=True)
 
     @classmethod
     def from_environment(cls) -> "LongTermMemory | None":
@@ -201,6 +232,119 @@ class LongTermMemory:
                 yield
             finally:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _empty_knowledge() -> dict:
+        """Return a new empty single-file knowledge document."""
+        return {
+            "schema_version": KNOWLEDGE_SCHEMA_VERSION, "category_schema_version": CATEGORY_SCHEMA_VERSION,
+            "revision": 0, "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"), "lessons": [],
+        }
+
+    @staticmethod
+    def _validate_category(category: object, subcategory: object) -> None:
+        """Reject categories outside the program-owned, versioned taxonomy."""
+        if not isinstance(category, str) or not isinstance(subcategory, str):
+            raise ValueError("Lesson category and subcategory must be strings")
+        if category not in CATEGORIES or subcategory not in CATEGORIES[category]:
+            raise ValueError(f"Unsupported lesson category: {category}/{subcategory}")
+
+    @staticmethod
+    def category_schema() -> dict:
+        """Return the JSON-safe, deterministic category allowlist for Curator prompts."""
+        return {category: sorted(subcategories) for category, subcategories in sorted(CATEGORIES.items())}
+
+    @staticmethod
+    def _lesson_version(lesson: dict) -> dict:
+        """Return a complete immutable content/provenance snapshot without nested history."""
+        fields = (
+            "current_version", "category", "subcategory", *LESSON_FIELDS, "source_record_ids", "source_batches",
+            "independent_experiment_count", "evidence_status", "lifecycle_status", "conflicts_with",
+            "related_lessons", "usage_feedback", "content_sha256",
+        )
+        return {field: lesson[field] for field in fields if field in lesson}
+
+    def _legacy_knowledge_locked(self) -> dict:
+        """Convert the old per-lesson layout to the single-file document in memory."""
+        knowledge = self._empty_knowledge()
+        for current_path in sorted(self.lessons.glob("*/current.json")):
+            current = _read_json(current_path, None)
+            if not isinstance(current, dict):
+                raise ValueError(f"Invalid legacy lesson: {current_path}")
+            legacy_versions = []
+            for version_path in sorted((current_path.parent / "versions").glob("v*.json")):
+                version = _read_json(version_path, None)
+                if not isinstance(version, dict):
+                    raise ValueError(f"Invalid legacy lesson version: {version_path}")
+                if version.get("version") == current.get("version"):
+                    continue
+                snapshot = self._convert_legacy_lesson(version)
+                snapshot.pop("id", None)
+                snapshot.pop("versions", None)
+                snapshot["change_reason"] = "Imported from legacy lesson history"
+                snapshot["recorded_at"] = None
+                legacy_versions.append(snapshot)
+            lesson = self._convert_legacy_lesson(current)
+            lesson["versions"] = legacy_versions
+            knowledge["lessons"].append(lesson)
+        return knowledge
+
+    @staticmethod
+    def _convert_legacy_lesson(record: dict) -> dict:
+        """Normalize one legacy lesson head/version and assign the safe fallback category."""
+        version = record.get("version")
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise ValueError("Legacy lesson has an invalid version")
+        normalized = {key: value for key, value in record.items()
+                      if key not in ("history", "source_snapshots", "version")}
+        normalized.update(
+            current_version=version,
+            category=record.get("category", "general"),
+            subcategory=record.get("subcategory", "unclassified"),
+            lifecycle_status=record.get("lifecycle_status", "active"),
+            related_lessons=record.get("related_lessons", []),
+            usage_feedback=record.get("usage_feedback", {"helpful": 0, "harmful": 0, "events": []}),
+            versions=[],
+        )
+        LongTermMemory._validate_category(normalized["category"], normalized["subcategory"])
+        return normalized
+
+    def _load_knowledge_locked(self, *, create: bool = True) -> dict:
+        """Load the authoritative store or atomically import the legacy lesson tree."""
+        if self.knowledge_path.is_file():
+            knowledge = _read_json(self.knowledge_path, None)
+            self._validate_knowledge(knowledge)
+            return knowledge
+        knowledge = self._legacy_knowledge_locked()
+        if create:
+            self._validate_knowledge(knowledge)
+            _atomic_json(self.knowledge_path, knowledge)
+        return knowledge
+
+    @staticmethod
+    def _validate_knowledge(knowledge: object) -> None:
+        """Validate the top-level knowledge file and all current lesson records."""
+        required_fields = {"schema_version", "category_schema_version", "revision", "updated_at", "lessons"}
+        if not isinstance(knowledge, dict) or set(knowledge) != required_fields:
+            raise ValueError("Invalid knowledge document fields")
+        if knowledge["schema_version"] != KNOWLEDGE_SCHEMA_VERSION:
+            raise ValueError("Unsupported knowledge schema version")
+        if knowledge["category_schema_version"] != CATEGORY_SCHEMA_VERSION:
+            raise ValueError("Unsupported category schema version")
+        revision = knowledge["revision"]
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+            raise ValueError("Invalid knowledge revision")
+        if not isinstance(knowledge["updated_at"], str) or not isinstance(knowledge["lessons"], list):
+            raise ValueError("Invalid knowledge metadata or lessons")
+        identities = set()
+        for lesson in knowledge["lessons"]:
+            if not isinstance(lesson, dict) or not isinstance(lesson.get("id"), str):
+                raise ValueError("Invalid knowledge lesson")
+            if lesson["id"] in identities:
+                raise ValueError(f"Duplicate knowledge lesson ID: {lesson['id']}")
+            identities.add(lesson["id"])
+            LongTermMemory._validate_category(lesson.get("category"), lesson.get("subcategory"))
+            LongTermMemory._validate_lesson_record(lesson)
 
     def _experiment_id(self, document: dict, source: Path) -> str:
         """Return a stable experiment ID, including for legacy short-term files."""
@@ -315,7 +459,8 @@ class LongTermMemory:
         source = experience_path.resolve()
         raw = source.read_bytes()
         document = _load_json(raw)
-        if (not isinstance(document, dict) or set(document) not in ({"context", "memories"}, {"schema_version", "context", "memories"})
+        allowed_fields = ({"context", "memories"}, {"schema_version", "context", "memories"})
+        if (not isinstance(document, dict) or set(document) not in allowed_fields
                 or not isinstance(document.get("context"), dict) or not isinstance(document.get("memories"), list)):
             raise ValueError(f"Invalid short-term experience document: {source}")
         if document.get("schema_version", 1) not in (1, 2):
@@ -397,7 +542,6 @@ class LongTermMemory:
                 updated_at=datetime.now().astimezone().isoformat(timespec="seconds"),
             )
             _atomic_json(manifest_path, manifest)
-            self.rebuild_index_locked()
         return {"experiment_id": experiment_id, "snapshot": str(snapshot), "sha256": source_digest}
 
     @staticmethod
@@ -429,6 +573,123 @@ class LongTermMemory:
         return {field: lesson[field] for field in LESSON_FIELDS} | {"source_record_ids": source_ids}
 
     @staticmethod
+    def _validate_lesson_record(lesson: dict) -> None:
+        """Validate a program-owned current lesson stored in knowledge.json."""
+        required = {
+            "id", "current_version", "category", "subcategory", "lifecycle_status", *LESSON_FIELDS,
+            "source_record_ids", "source_batches", "independent_experiment_count", "evidence_status",
+            "conflicts_with", "related_lessons", "usage_feedback", "content_sha256", "versions",
+        }
+        if set(lesson) != required:
+            raise ValueError("Invalid stored lesson fields")
+        version = lesson["current_version"]
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise ValueError("Invalid stored lesson version")
+        if lesson["lifecycle_status"] not in ("active", "needs_review", "superseded"):
+            raise ValueError("Invalid lesson lifecycle status")
+        candidate = {field: lesson[field] for field in LESSON_FIELDS}
+        candidate["source_record_ids"] = lesson["source_record_ids"]
+        LongTermMemory.validate_lesson(candidate)
+        if (not isinstance(lesson["source_batches"], list)
+                or not isinstance(lesson["conflicts_with"], list)
+                or not isinstance(lesson["related_lessons"], list)
+                or not isinstance(lesson["versions"], list)):
+            raise ValueError("Invalid lesson provenance or history")
+        for batch in lesson["source_batches"]:
+            if (not isinstance(batch, dict)
+                    or set(batch) != {"experiment_id", "snapshot_sha256", "source_record_ids"}
+                    or not isinstance(batch["experiment_id"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", batch["snapshot_sha256"])
+                    or not isinstance(batch["source_record_ids"], list)):
+                raise ValueError("Invalid lesson source batch")
+        feedback = lesson["usage_feedback"]
+        if (not isinstance(feedback, dict) or set(feedback) != {"helpful", "harmful", "events"}
+                or not isinstance(feedback["helpful"], int) or isinstance(feedback["helpful"], bool)
+                or not isinstance(feedback["harmful"], int) or isinstance(feedback["harmful"], bool)
+                or min(feedback["helpful"], feedback["harmful"]) < 0 or not isinstance(feedback["events"], list)):
+            raise ValueError("Invalid lesson usage feedback")
+        feedback_counts = {"helpful": 0, "harmful": 0}
+        for event in feedback["events"]:
+            fields = {"lesson_id", "lesson_version", "source_record_id", "outcome", "reason", "experiment_id",
+                      "event_id"}
+            if (not isinstance(event, dict) or set(event) != fields
+                    or event.get("outcome") not in ("helpful", "harmful", "neutral")
+                    or not isinstance(event.get("event_id"), str)):
+                raise ValueError("Invalid lesson feedback event")
+            if event["outcome"] in feedback_counts:
+                feedback_counts[event["outcome"]] += 1
+        if feedback_counts != {key: feedback[key] for key in feedback_counts}:
+            raise ValueError("Lesson usage feedback counts do not match events")
+        count = lesson["independent_experiment_count"]
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ValueError("Invalid independent experiment count")
+        if not isinstance(lesson["evidence_status"], str) or not re.fullmatch(r"[0-9a-f]{64}",
+                                                                              lesson["content_sha256"]):
+            raise ValueError("Invalid lesson evidence status or digest")
+        version_fields = {
+            "current_version", "category", "subcategory", *LESSON_FIELDS, "source_record_ids", "source_batches",
+            "independent_experiment_count", "evidence_status", "lifecycle_status", "conflicts_with",
+            "related_lessons", "usage_feedback", "content_sha256", "change_reason", "recorded_at",
+        }
+        previous_version = 0
+        for snapshot in lesson["versions"]:
+            if not isinstance(snapshot, dict) or set(snapshot) != version_fields:
+                raise ValueError("Invalid lesson history version")
+            if (not isinstance(snapshot["current_version"], int)
+                    or snapshot["current_version"] <= previous_version
+                    or snapshot["current_version"] >= lesson["current_version"]):
+                raise ValueError("Lesson history versions are not strictly ordered")
+            LongTermMemory._validate_category(snapshot["category"], snapshot["subcategory"])
+            previous_version = snapshot["current_version"]
+
+    @staticmethod
+    def validate_curation_operations(candidates: object, operations: object) -> list[dict]:
+        """Validate Curator operations before applying any knowledge changes."""
+        if not isinstance(candidates, list) or not isinstance(operations, list):
+            raise ValueError("Curator candidates and operations must be arrays")
+        validated_candidates = [LongTermMemory.validate_lesson(item) for item in candidates]
+        seen = set()
+        validated = []
+        for operation in operations:
+            if not isinstance(operation, dict) or operation.get("type") not in LESSON_CURATION_TYPES:
+                raise ValueError("Invalid Curator operation type")
+            op_type = operation["type"]
+            expected = {"type", "candidate_index", "reason"}
+            if op_type in ("ADD", "KEEP_SEPARATE"):
+                expected |= {"category", "subcategory"}
+            if op_type == "KEEP_SEPARATE":
+                expected.add("related_id")
+            if op_type == "ATTACH_EVIDENCE":
+                expected.add("target_id")
+            if op_type == "REFINE":
+                expected |= {"target_id", "category", "subcategory", "content"}
+            if set(operation) != expected:
+                raise ValueError(f"Invalid {op_type} operation fields")
+            index = operation["candidate_index"]
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0 \
+                    or index >= len(validated_candidates) or index in seen:
+                raise ValueError("Invalid or duplicate Curator candidate index")
+            seen.add(index)
+            if not isinstance(operation["reason"], str) or not operation["reason"].strip():
+                raise ValueError("Curator operation needs a reason")
+            if op_type in ("ADD", "KEEP_SEPARATE", "REFINE"):
+                LongTermMemory._validate_category(operation["category"], operation["subcategory"])
+            if op_type in ("ATTACH_EVIDENCE", "REFINE"):
+                if not isinstance(operation["target_id"], str) or not operation["target_id"].strip():
+                    raise ValueError("Curator operation target ID is invalid")
+            if op_type == "KEEP_SEPARATE" and (
+                    not isinstance(operation["related_id"], str) or not operation["related_id"].strip()):
+                raise ValueError("KEEP_SEPARATE requires a related lesson ID")
+            if op_type == "REFINE":
+                content = operation["content"]
+                candidate = dict(content, source_record_ids=validated_candidates[index]["source_record_ids"])
+                LongTermMemory.validate_lesson(candidate)
+            validated.append(operation)
+        if seen != set(range(len(validated_candidates))):
+            raise ValueError("Curator must decide every candidate exactly once")
+        return validated
+
+    @staticmethod
     def source_record_ids(document: dict, experiment_id: str) -> set[str]:
         """Build allowable source identifiers from program-owned stage metadata."""
         sources = set()
@@ -451,9 +712,9 @@ class LongTermMemory:
             sources.add(":".join(quote(field, safe="") for field in fields))
         return sources
 
-    def publish_candidates(self, candidates: object, document: dict, *, experiment_id: str,
-                           snapshot_sha256: str) -> list[str]:
-        """Validate, deduplicate, version, and publish extracted lessons."""
+    def _validate_archived_candidates(self, candidates: object, document: dict, *, experiment_id: str,
+                                      snapshot_sha256: str) -> list[dict]:
+        """Validate candidates against an immutable experiment snapshot."""
         if not re.fullmatch(r"[0-9a-f]{64}", snapshot_sha256):
             raise ValueError("Invalid source snapshot digest")
         if not isinstance(candidates, list):
@@ -468,87 +729,288 @@ class LongTermMemory:
         lessons = [self.validate_lesson(candidate) for candidate in candidates]
         if any(not set(lesson["source_record_ids"]) <= allowed_sources for lesson in lessons):
             raise ValueError("Lesson cites stage records outside the archived experiment")
+        return lessons
+
+    @staticmethod
+    def _lesson_key(lesson: dict) -> dict:
+        """Build a stable identity from the existing exact-match lesson contract."""
+        return {
+            "problem": " ".join(lesson["problem"].casefold().split()),
+            "applicable_stages": sorted(lesson["applicable_stages"]),
+            "conditions": lesson["conditions"],
+            "action": " ".join(lesson["action"].casefold().split()),
+        }
+
+    @staticmethod
+    def _source_batch(experiment_id: str, snapshot_sha256: str, source_ids: list[str]) -> dict:
+        """Create the program-owned source binding for one immutable snapshot."""
+        return {"experiment_id": experiment_id, "snapshot_sha256": snapshot_sha256,
+                "source_record_ids": sorted(set(source_ids))}
+
+    def _new_lesson(self, lesson: dict, *, category: str, subcategory: str, experiment_id: str,
+                    snapshot_sha256: str, related_lessons: Optional[list[str]] = None,
+                    force_distinct_id: bool = False) -> dict:
+        """Create one versioned program-owned lesson record."""
+        source_ids = sorted(set(lesson["source_record_ids"]))
+        source_batches = [self._source_batch(experiment_id, snapshot_sha256, source_ids)]
+        identity = self._lesson_key(lesson)
+        if force_distinct_id:
+            identity = {
+                "base": identity, "category": category, "subcategory": subcategory,
+                "content": {field: lesson[field] for field in LESSON_FIELDS},
+            }
+        record = {
+            "id": _digest(_canonical(identity).encode())[:24],
+            "current_version": 1, "category": category, "subcategory": subcategory,
+            "lifecycle_status": "active", **{field: lesson[field] for field in LESSON_FIELDS},
+            "source_record_ids": source_ids, "source_batches": source_batches,
+            "independent_experiment_count": 1, "evidence_status": "candidate", "conflicts_with": [],
+            "related_lessons": sorted(set(related_lessons or [])),
+            "usage_feedback": {"helpful": 0, "harmful": 0, "events": []}, "versions": [],
+        }
+        record["content_sha256"] = _digest(_canonical({
+            **{field: record[field] for field in LESSON_FIELDS},
+            "category": category, "subcategory": subcategory,
+        }).encode())
+        return record
+
+    def curation_context(self, candidates: list[dict], *, limit: int = 32) -> dict:
+        """Return a bounded, deterministic view of existing lessons for Curator review."""
+        knowledge = self._load_knowledge()
+        candidate_terms = _query_terms(" ".join(
+            " ".join(str(candidate.get(field, "")) for field in ("problem", "action", "mechanism"))
+            for candidate in candidates
+        ))
+        ranked = []
+        for lesson in knowledge["lessons"]:
+            body = " ".join(str(lesson.get(field, ""))
+                            for field in ("problem", "action", "mechanism", "observations"))
+            overlap = len(candidate_terms & _query_terms(body))
+            ranked.append((overlap, lesson["id"], lesson))
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return {"base_revision": knowledge["revision"], "lessons": [item[2] for item in ranked[:limit]]}
+
+    @staticmethod
+    def injected_lessons(document: dict, experiment_id: str) -> list[dict]:
+        """Collect only lesson IDs and versions actually injected into archived stage sessions."""
+        injected = {}
+        for memory in document.get("memories", []):
+            if "memory_id" in memory:
+                source_id = ":".join(quote(value, safe="") for value in (
+                    experiment_id, "batch", memory["memory_id"],
+                ))
+            else:
+                identity = str(memory.get("session_id") or memory.get("evaluation_id") or "unknown")
+                fields = (
+                    experiment_id, str(memory.get("run_id") or "unknown-run"), str(memory["stage"]), identity,
+                    str(memory.get("attempt_id") or "no-attempt"), str(memory.get("parent_id") or "no-parent"),
+                    str(memory.get("candidate_id") or "no-candidate"),
+                    str(memory.get("evaluation_id") or "no-evaluation"),
+                )
+                source_id = ":".join(quote(field, safe="") for field in fields)
+            for source in memory.get("sources", []):
+                chat = source.get("chat") if isinstance(source, dict) else None
+                if not isinstance(chat, str) or not chat:
+                    continue
+                path = Path(chat) / "memory-context.json"
+                try:
+                    context = _read_json(path, {})
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(context, dict):
+                    continue
+                for lesson in context.get("long_term", []):
+                    if not isinstance(lesson, dict) or not isinstance(lesson.get("id"), str):
+                        continue
+                    version = lesson.get("version")
+                    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+                        continue
+                    key = (lesson["id"], version, source_id)
+                    injected[key] = {
+                        "lesson_id": lesson["id"], "lesson_version": version, "source_record_id": source_id,
+                        "stage": source.get("stage"),
+                    }
+        return [injected[key] for key in sorted(injected)]
+
+    @staticmethod
+    def validate_usage_feedback(feedback: object, injected_lessons: list[dict]) -> list[dict]:
+        """Validate feedback only for a lesson version and source session actually injected."""
+        if not isinstance(feedback, list):
+            raise ValueError("Curator feedback must be an array")
+        allowed = {
+            (item["lesson_id"], item["lesson_version"], item["source_record_id"])
+            for item in injected_lessons
+        }
+        seen = set()
+        for item in feedback:
+            expected = {"lesson_id", "lesson_version", "source_record_id", "outcome", "reason"}
+            if not isinstance(item, dict) or set(item) != expected:
+                raise ValueError("Invalid Curator feedback fields")
+            if (not isinstance(item["lesson_id"], str) or not isinstance(item["source_record_id"], str)
+                    or not isinstance(item["lesson_version"], int) or isinstance(item["lesson_version"], bool)
+                    or item["lesson_version"] < 1):
+                raise ValueError("Invalid Curator feedback identity")
+            key = (item["lesson_id"], item["lesson_version"], item["source_record_id"])
+            if key not in allowed or key in seen:
+                raise ValueError("Feedback does not match a unique injected lesson/version/source")
+            seen.add(key)
+            if item["outcome"] not in ("helpful", "harmful", "neutral"):
+                raise ValueError("Invalid Curator feedback outcome")
+            if not isinstance(item["reason"], str) or not item["reason"].strip():
+                raise ValueError("Curator feedback needs an evidence-based reason")
+        return feedback
+
+    def _load_knowledge(self) -> dict:
+        """Load the knowledge document, importing a legacy layout under the process lock if needed."""
+        if self.knowledge_path.is_file():
+            knowledge = _read_json(self.knowledge_path, None)
+            self._validate_knowledge(knowledge)
+            return knowledge
+        with self._locked():
+            return self._load_knowledge_locked()
+
+    def _append_sources(self, target: dict, candidate: dict, experiment_id: str, snapshot_sha256: str) -> bool:
+        """Idempotently attach validated source IDs and their snapshot binding."""
+        changed = False
+        source_ids = sorted(set(target["source_record_ids"]) | set(candidate["source_record_ids"]))
+        if source_ids != target["source_record_ids"]:
+            target["source_record_ids"] = source_ids
+            changed = True
+        batch = self._source_batch(experiment_id, snapshot_sha256, candidate["source_record_ids"])
+        if batch not in target["source_batches"]:
+            target["source_batches"].append(batch)
+            changed = True
+        experiment_count = len({item["experiment_id"] for item in target["source_batches"]})
+        if experiment_count != target["independent_experiment_count"]:
+            target["independent_experiment_count"] = experiment_count
+            changed = True
+        return changed
+
+    def apply_curation(self, candidates: object, operations: object, document: dict, *, experiment_id: str,
+                       snapshot_sha256: str, expected_revision: Optional[int], feedback: object = None,
+                       injected_lessons: Optional[list[dict]] = None) -> list[str]:
+        """Validate and atomically apply Curator decisions to the single-file knowledge store."""
+        lessons = self._validate_archived_candidates(
+            candidates, document, experiment_id=experiment_id, snapshot_sha256=snapshot_sha256,
+        )
+        decisions = self.validate_curation_operations(lessons, operations)
+        injected = injected_lessons or []
+        feedback_rows = self.validate_usage_feedback([] if feedback is None else feedback, injected)
         published = []
         with self._locked():
-            for lesson in lessons:
-                key = {
-                    "problem": " ".join(lesson["problem"].casefold().split()),
-                    "applicable_stages": sorted(lesson["applicable_stages"]),
-                    "conditions": lesson["conditions"],
-                    "action": " ".join(lesson["action"].casefold().split()),
-                }
-                lesson_id = _digest(_canonical(key).encode())[:24]
-                directory = self.lessons / lesson_id
-                current_path = directory / "current.json"
-                current = _read_json(current_path, None)
-                if current is None:
-                    version_number = 1
-                    combined_sources = sorted(set(lesson["source_record_ids"]))
-                    combined_snapshots = [snapshot_sha256]
-                    source_batches = [{
-                        "experiment_id": experiment_id,
-                        "snapshot_sha256": snapshot_sha256,
-                        "source_record_ids": sorted(set(lesson["source_record_ids"])),
-                    }]
-                    history = []
-                else:
-                    if not isinstance(current, dict) or current.get("id") != lesson_id:
-                        raise ValueError(f"Invalid long-term lesson: {current_path}")
-                    if all(current.get(field) == lesson[field] for field in LESSON_FIELDS):
-                        combined_sources = sorted(set(current.get("source_record_ids", ()))
-                                                   | set(lesson["source_record_ids"]))
-                        combined_snapshots = sorted(set(current.get("source_snapshots", ())) | {snapshot_sha256})
-                        if (combined_sources == current.get("source_record_ids", [])
-                                and combined_snapshots == current.get("source_snapshots", [])):
-                            published.append(lesson_id)
+            knowledge = self._load_knowledge_locked()
+            if expected_revision is not None and knowledge["revision"] != expected_revision:
+                raise ValueError("Knowledge store changed during curation; retry against the latest revision")
+            by_id = {lesson["id"]: lesson for lesson in knowledge["lessons"]}
+            changed = False
+            for operation in decisions:
+                candidate = lessons[operation["candidate_index"]]
+                op_type = operation["type"]
+                if op_type == "NOOP":
+                    continue
+                if op_type in ("ADD", "KEEP_SEPARATE"):
+                    if op_type == "KEEP_SEPARATE" and operation["related_id"] not in by_id:
+                        raise ValueError("KEEP_SEPARATE relation target does not exist")
+                    related = [operation["related_id"]] if op_type == "KEEP_SEPARATE" else []
+                    if op_type == "ADD":
+                        identical = next((item for item in knowledge["lessons"]
+                                          if (item["category"], item["subcategory"]) ==
+                                          (operation["category"], operation["subcategory"])
+                                          and all(item.get(field) == candidate[field]
+                                                  for field in LESSON_FIELDS)), None)
+                        if identical is not None:
+                            changed |= self._append_sources(identical, candidate, experiment_id, snapshot_sha256)
+                            published.append(identical["id"])
                             continue
+                    base_id = _digest(_canonical(self._lesson_key(candidate)).encode())[:24]
+                    collision = by_id.get(base_id)
+                    if op_type == "ADD" and collision is not None:
+                        same_content = all(collision.get(field) == candidate[field] for field in LESSON_FIELDS)
+                        same_category = (collision["category"], collision["subcategory"]) == (
+                            operation["category"], operation["subcategory"],
+                        )
+                        if same_content and same_category:
+                            changed |= self._append_sources(collision, candidate, experiment_id, snapshot_sha256)
+                            published.append(collision["id"])
+                            continue
+                    record = self._new_lesson(
+                        candidate, category=operation["category"], subcategory=operation["subcategory"],
+                        experiment_id=experiment_id, snapshot_sha256=snapshot_sha256, related_lessons=related,
+                        force_distinct_id=op_type == "KEEP_SEPARATE" or base_id in by_id,
+                    )
+                    existing = by_id.get(record["id"])
+                    if existing is None:
+                        knowledge["lessons"].append(record)
+                        by_id[record["id"]] = record
+                        changed = True
                     else:
-                        combined_sources = sorted(set(current.get("source_record_ids", ()))
-                                                   | set(lesson["source_record_ids"]))
-                        combined_snapshots = sorted(set(current.get("source_snapshots", ())) | {snapshot_sha256})
-                    version_number = int(current.get("version", 0)) + 1
-                    history = list(current.get("history", []))
-                    history.append({"version": current["version"], "sha256": current["content_sha256"]})
-                    source_batches = list(current.get("source_batches", []))
-                    batch = {
-                        "experiment_id": experiment_id,
-                        "snapshot_sha256": snapshot_sha256,
-                        "source_record_ids": sorted(set(lesson["source_record_ids"])),
-                    }
-                    if batch not in source_batches:
-                        source_batches.append(batch)
-                content = {field: lesson[field] for field in LESSON_FIELDS}
-                content["source_record_ids"] = combined_sources
-                content["source_snapshots"] = combined_snapshots
-                content["source_batches"] = source_batches
-                record = {
-                    "id": lesson_id,
-                    "version": version_number,
-                    **content,
-                    "independent_experiment_count": len({item.split(":", 1)[0] for item in combined_sources}),
-                    "evidence_status": "candidate",
-                    "conflicts_with": [],
-                    "history": history,
+                        changed |= self._append_sources(existing, candidate, experiment_id, snapshot_sha256)
+                    published.append(record["id"])
+                    continue
+                target = by_id.get(operation["target_id"])
+                if target is None:
+                    raise ValueError(f"Curator target does not exist: {operation['target_id']}")
+                if op_type == "ATTACH_EVIDENCE":
+                    if self._lesson_key(target) != self._lesson_key(candidate):
+                        raise ValueError("ATTACH_EVIDENCE target does not match candidate identity")
+                    changed |= self._append_sources(target, candidate, experiment_id, snapshot_sha256)
+                    published.append(target["id"])
+                    continue
+                revised = dict(operation["content"], source_record_ids=candidate["source_record_ids"])
+                if not set(revised["applicable_stages"]) & set(target["applicable_stages"]):
+                    raise ValueError("REFINE cannot remove all existing applicable stages")
+                target["versions"].append({
+                    **self._lesson_version(target), "change_reason": operation["reason"],
+                    "recorded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                })
+                for field in LESSON_FIELDS:
+                    target[field] = revised[field]
+                target["category"] = operation["category"]
+                target["subcategory"] = operation["subcategory"]
+                target["current_version"] += 1
+                self._append_sources(target, candidate, experiment_id, snapshot_sha256)
+                target["content_sha256"] = _digest(_canonical({
+                    **{field: target[field] for field in LESSON_FIELDS},
+                    "category": target["category"], "subcategory": target["subcategory"],
+                }).encode())
+                changed = True
+                published.append(target["id"])
+            for item in feedback_rows:
+                target = by_id.get(item["lesson_id"])
+                if target is None or target["current_version"] < item["lesson_version"]:
+                    raise ValueError("Feedback target lesson/version is unavailable")
+                event = {
+                    **item, "experiment_id": experiment_id,
+                    "event_id": _digest(_canonical({
+                        "experiment_id": experiment_id, "lesson_id": item["lesson_id"],
+                        "lesson_version": item["lesson_version"], "source_record_id": item["source_record_id"],
+                    }).encode()),
                 }
-                record["content_sha256"] = _digest(_canonical(content).encode())
-                version_path = directory / "versions" / f"v{version_number:04d}.json"
-                _atomic_json(version_path, record)
-                _atomic_json(current_path, record)
-                published.append(lesson_id)
-            self._mark_conflicts_locked()
-            self.rebuild_index_locked()
+                existing_events = target["usage_feedback"]["events"]
+                previous_event = next((row for row in existing_events if row.get("event_id") == event["event_id"]),
+                                      None)
+                if previous_event is not None:
+                    if previous_event.get("outcome") != event["outcome"]:
+                        raise ValueError("Conflicting feedback for the same lesson version and source")
+                    continue
+                existing_events.append(event)
+                if item["outcome"] in ("helpful", "harmful"):
+                    target["usage_feedback"][item["outcome"]] += 1
+                changed = True
+            if changed:
+                self._mark_conflicts(knowledge["lessons"])
+                knowledge["revision"] += 1
+                knowledge["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+                self._validate_knowledge(knowledge)
+                _atomic_json(self.knowledge_path, knowledge)
         return published
 
-    def _mark_conflicts_locked(self) -> None:
+    @staticmethod
+    def _mark_conflicts(lessons: list[dict]) -> None:
         """Flag same-problem, overlapping-stage lessons with different actions."""
-        rows = []
-        for path in self.lessons.glob("*/current.json"):
-            lesson = _read_json(path, None)
-            if isinstance(lesson, dict):
-                rows.append((path, lesson))
-        conflicts = {lesson["id"]: set() for _, lesson in rows}
-        for index, (_, left) in enumerate(rows):
-            for _, right in rows[index + 1:]:
+        conflicts = {lesson["id"]: set() for lesson in lessons}
+        for index, left in enumerate(lessons):
+            for right in lessons[index + 1:]:
                 left_problem = " ".join(left["problem"].casefold().split())
                 right_problem = " ".join(right["problem"].casefold().split())
                 same_problem = left_problem == right_problem
@@ -563,57 +1025,19 @@ class LongTermMemory:
                 if same_problem and overlapping and not incompatible and left["action"] != right["action"]:
                     conflicts[left["id"]].add(right["id"])
                     conflicts[right["id"]].add(left["id"])
-        for path, lesson in rows:
+        for lesson in lessons:
             expected = sorted(conflicts[lesson["id"]])
-            if lesson.get("conflicts_with", []) != expected:
-                lesson["conflicts_with"] = expected
-                self._write_revision(path.parent, lesson)
+            lesson["conflicts_with"] = expected
 
-    @staticmethod
-    def _write_revision(directory: Path, lesson: dict) -> None:
-        """Store conflict metadata as a new immutable lesson revision."""
-        version_number = int(lesson["version"]) + 1
-        previous = {"version": lesson["version"], "sha256": lesson["content_sha256"]}
-        updated = dict(lesson)
-        updated["version"] = version_number
-        updated["history"] = [*lesson.get("history", []), previous]
-        version_path = directory / "versions" / f"v{version_number:04d}.json"
-        _atomic_json(version_path, updated)
-        _atomic_json(directory / "current.json", updated)
-
-    def rebuild_index_locked(self) -> None:
-        """Rebuild the derived index from experiment manifests and lesson heads."""
-        experiment_rows = []
-        for path in sorted(self.experiments.glob("*/manifest.json")):
-            item = _read_json(path, None)
-            if isinstance(item, dict):
-                experiment_rows.append({
-                    "experiment_id": item.get("experiment_id"),
-                    "latest_snapshot": item.get("latest_snapshot"),
-                    "updated_at": item.get("updated_at"),
-                    "path": str(path.relative_to(self.root)),
-                })
-        lesson_rows = []
-        for path in sorted(self.lessons.glob("*/current.json")):
-            item = _read_json(path, None)
-            if isinstance(item, dict):
-                lesson_rows.append({
-                    "id": item.get("id"), "version": item.get("version"),
-                    "applicable_stages": item.get("applicable_stages", []),
-                    "problem": item.get("problem", ""), "evidence_status": item.get("evidence_status"),
-                    "independent_experiment_count": item.get("independent_experiment_count", 0),
-                    "path": str(path.relative_to(self.root)),
-                })
-        _atomic_json(self.root / "index.json", {"experiments": experiment_rows, "lessons": lesson_rows})
-
-    def retrieve(self, stage: str | None, context: dict, query: str = "") -> list[dict]:
+    def retrieve(self, stage: Optional[str], context: dict, query: str = "") -> list[dict]:
         """Retrieve stage-compatible lessons whose known conditions do not conflict."""
         current = _flatten(context)
         terms = _query_terms(query + " " + _canonical(context))
         ranked = []
-        for path in self.lessons.glob("*/current.json"):
-            lesson = _read_json(path, None)
-            if not isinstance(lesson, dict) or (stage is not None and stage not in lesson.get("applicable_stages", [])):
+        knowledge = self._load_knowledge()
+        for lesson in knowledge["lessons"]:
+            if (lesson.get("lifecycle_status") != "active"
+                    or (stage is not None and stage not in lesson.get("applicable_stages", []))):
                 continue
             source_batches = lesson.get("source_batches", [])
             if not source_batches:
@@ -654,13 +1078,15 @@ class LongTermMemory:
             score = (matched, -len(unverified), overlap, lesson.get("independent_experiment_count", 0),
                      len(lesson.get("source_record_ids", ())))
             item = {
-                "id": lesson["id"], "version": lesson["version"], "problem": lesson["problem"],
+                "id": lesson["id"], "version": lesson["current_version"],
+                "category": lesson["category"], "subcategory": lesson["subcategory"],
+                "lifecycle_status": lesson["lifecycle_status"], "problem": lesson["problem"],
                 "applicable_stages": lesson["applicable_stages"], "conditions": lesson["conditions"],
                 "condition_match": "unverified" if unverified else "matched",
                 "unverified_conditions": unverified, "action": lesson["action"], "mechanism": lesson["mechanism"],
                 "observations": lesson["observations"], "limitations": lesson["limitations"],
                 "sources": lesson.get("source_record_ids", []),
-                "source_snapshots": lesson.get("source_snapshots", []),
+                "source_snapshots": sorted({batch["snapshot_sha256"] for batch in available_batches}),
                 "source_archives": [
                     str(self.experiments / batch["experiment_id"] / "snapshots"
                         / f"{batch['snapshot_sha256']}.json")
@@ -668,7 +1094,7 @@ class LongTermMemory:
                 ],
                 "source_availability": "complete" if len(available_batches) == len(source_batches) else "partial",
                 "independent_experiment_count": len({batch["experiment_id"] for batch in available_batches}),
-                "evidence_status": "candidate",
+                "evidence_status": lesson.get("evidence_status", "candidate"),
                 "conflicts_with": lesson.get("conflicts_with", []),
             }
             ranked.append((score, item))
@@ -690,7 +1116,6 @@ class LongTermMemory:
             summaries = manifest.setdefault("summaries", {})
             summaries[snapshot_digest] = {"lesson_ids": sorted(set(lesson_ids)), "completed_at": time.time()}
             _atomic_json(manifest_path, manifest)
-            self.rebuild_index_locked()
 
     def is_summarized(self, experiment_id: str, snapshot_digest: str) -> bool:
         """Check whether a particular immutable snapshot already has a summary."""

@@ -136,11 +136,11 @@ Agent 按记录的 stage 区分本阶段历史与上游结论。上游记忆解�
 ```text
 <CO_RSI_MEMORY_DIR>/
 ├── experiments/  # 每个实验的上下文、短期记忆快照和必要证据
-├── lessons/      # 可独立版本化的通用经验
-└── index.json    # 可从实验档案和经验条目重建的检索索引
+├── knowledge.json # 所有长期经验、版本、分类、来源和反馈
+└── lessons/      # 旧版 per-lesson 库的只读迁移来源，可选保留
 ```
 
-首版采用普通 JSON 文件，不引入向量数据库。`experiments/<experiment_id>/snapshots/<sha256>.json` 保存内容寻址的短期记忆快照，`manifest.json` 记录版本、证据和提炼状态；有界的 JSON/Markdown 阶段证据复制到按内容摘要命名的 `evidence/`。经验保存在 `lessons/<lesson_id>/current.json` 和不可变的 `versions/` 中，`index.json` 可由档案和当前经验重建。每次更新使用进程间文件锁和同目录原子替换。当前实现单个文件原子发布，索引可重建。长期目录不可用时，实验继续运行并写入进度状态；不得因此改变正式评测或阶段结果。
+采用普通 JSON 文件，不引入向量数据库。`experiments/<experiment_id>/snapshots/<sha256>.json` 保存内容寻址的短期记忆快照，`manifest.json` 记录快照、证据和提炼状态；有界的 JSON/Markdown 阶段证据复制到按内容摘要命名的 `evidence/`。所有长期经验和完整版本历史保存在 `knowledge.json`，不再写独立索引。首次读取或写入时，如发现旧 `lessons/<lesson_id>/current.json` 布局，则在进程锁内导入并原子创建知识文件；旧目录保留为只读迁移来源。长期目录不可用时，实验继续运行并写入进度状态；不得因此改变正式评测或阶段结果。
 
 ### 抽取与提炼
 
@@ -189,6 +189,75 @@ Agent 按记录的 stage 区分本阶段历史与上游结论。上游记忆解�
 阶段使用长期经验后，应在短期阶段记忆中引用其稳定 ID 和版本，并说明是否采用、采用或放弃的原因、当前条件是否匹配，以及结果支持、限制还是反驳了该经验。`experience` 总结阶段可检索本轮所有阶段适用的长期经验，对照上游记忆中引用的 ID/version 汇总反馈。后续提炼将这些反馈与原始来源一起纳入证据。
 
 被检索、注入或引用的次数不等于验证次数；同一实验的多条派生记录也不构成多个独立复现。首版条目均标为 `candidate`；独立来源数量按 experiment ID 去重展示，不自动等同于成功复现，是否支持结论仍需核对观察结果和正式证据。经验库展示证据数量时，应按独立实验来源计数，并可追溯每次复现条件。长期记忆同步或提炼失败只标记相应记录待重试，不改变实验成功、失败、晋级或正式评测结论。
+
+### 单文件长期知识库与经验整理实现
+
+当前实现将长期知识条目集中保存在权威文件 `knowledge.json`，减少文件数量并简化浏览、备份和整体迁移。旧 per-lesson 文件只在导入时读取，不双写；迁移成功后不再作为权威存储。
+
+```text
+<CO_RSI_MEMORY_DIR>/
+├── experiments/       # 不可变实验快照、manifest 和有界证据
+└── knowledge.json     # 全部长期知识、条目版本、来源和维护元数据
+```
+
+实验快照及其证据继续保存在 `experiments/`，不复制进知识库文件。`knowledge.json` 保存知识条目及指向实验档案的稳定来源引用。检索索引由该文件内的条目构建，或在内存中重建；不再需要独立 `lessons/` 目录和 `index.json` 文件。
+
+顶层至少包含 `schema_version`、`category_schema_version`、单调递增的 `revision`、更新时间和 `lessons` 数组。每个条目包含：
+
+- `id`：跨版本稳定的条目 ID。
+- `category` 和 `subcategory`：两级有限枚举，由 Curator Agent 从程序提供的允许值中选择，程序校验后保存。`category` 是稳定的一级 Playbook section，`subcategory` 细化知识主题；两者都不取代 `applicable_stages`。具体分类见下表。
+- `lifecycle_status`：知识维护状态，例如 `active`、`needs_review`、`superseded`。它与证据成熟度分开，现有 `evidence_status` 继续表示候选等证据状态。
+- `current_version` 和当前知识字段：包括 `problem`、`applicable_stages`、`conditions`、`action`、`mechanism`、`observations`、`limitations`。
+- `sources`：程序校验过的 source record ID、experiment ID、snapshot SHA-256 及必要的阶段定位信息。
+- `versions`：不可变的历史修订记录，含版本号、知识字段、来源、变更理由和时间。修订不能覆盖此前版本。
+- `usage_feedback`：可选的 helpful/harmful 计数及其反馈来源。反馈计数只代表 Agent 报告的使用效果，不替代独立实验来源数或正式证据。
+
+分类采用“一个主类别 + 一个主子类”，避免一个条目被重复归档。分类描述知识主题，不描述本轮运行结果；例如通信优化方法归性能优化，通信执行故障归评测与基础设施。建议的初始枚举如下，后续只能通过提升分类 schema 版本的方式扩展：
+
+| `category` | 有限的 `subcategory` 示例 | 边界说明 |
+| --- | --- | --- |
+| `model_integration` | `architecture_support`、`model_wiring`、`checkpoint_loading`、`adapter_implementation`、`framework_compatibility` | 模型结构接入、权重和输入输出适配 |
+| `precision_validation` | `numerical_mismatch`、`distributed_consistency`、`loss_gradient`、`dtype_precision`、`replay_reproducibility` | 精度差异、单卡/分布式一致性及复现验证 |
+| `performance_optimization` | `operator_fusion`、`kernel_optimization`、`compute_efficiency`、`memory_capacity_oom`、`memory_bandwidth`、`communication_efficiency`、`communication_overlap`、`runtime_configuration`、`profiling_measurement`、`performance_regression` | MFU、算子、显存、带宽、通信和性能相关配置；OOM 归入此类时表示容量/内存优化经验 |
+| `parallel_strategy` | `data_parallel`、`fsdp_hsdp`、`tensor_parallel`、`pipeline_parallel`、`expert_parallel`、`context_parallel`、`hybrid_layout`、`mesh_topology`、`load_balance` | 并行切分、布局、拓扑和负载均衡策略；若经验重点是通信算子性能而非布局选择，归 `performance_optimization` |
+| `evaluation_infrastructure` | `worker_failure`、`device_failure`、`communication_failure`、`timeout_resource`、`dependency_environment`、`evaluation_configuration`、`benchmark_protocol`、`report_integrity` | 评测未能可靠产出结果的环境或协议故障；通信中断归此类，不与通信性能优化混淆 |
+| `orchestration_memory` | `baseline_repair`、`candidate_promotion`、`retry_recovery`、`time_budget`、`memory_retrieval`、`memory_curation`、`memory_feedback` | Co-RSI 流程控制、恢复和经验记忆系统本身 |
+| `general` | `unclassified` | 只用于现有分类确实无法表达的可靠经验；Curator 不得用它回避可用的具体分类 |
+
+Curator 负责提出分类，程序负责检查 `(category, subcategory)` 是否属于版本化枚举，并验证其与内容及 stage 基本相符。无效组合不静默改写成其他类别，应拒绝本次整理并保留原知识库，避免分类漂移。检索仍以 stage、适用条件和问题相关性为准，分类用于组织、过滤提示和统计，不单独决定经验是否适用。
+
+知识整理增加 Curator 决策层，位于候选提炼之后、正式写入之前。Curator 输入本实验的候选及其来源，以及按阶段、条件和问题检索的相关旧条目；只输出结构化操作，不直接修改 `knowledge.json`。首版操作限定为：
+
+| 操作 | 适用情形 | 程序处理 |
+| --- | --- | --- |
+| `ADD` | 出现有证据支持且知识库中没有的新经验 | 分配稳定 ID，创建首个版本 |
+| `ATTACH_EVIDENCE` | 经验内容和适用条件实质相同，新的独立实验补充了来源 | 保持知识内容及版本不变，幂等追加来源 |
+| `REFINE` | 新证据补充或修正表达、适用边界 | 创建新版本，保留旧版本和变更理由 |
+| `KEEP_SEPARATE` | 表面相似，但适用条件或观察不同 | 保留独立条目，可记录关联或冲突 |
+| `NOOP` | 没有可靠的新知识或新增证据 | 不改知识库 |
+
+首版不允许 Curator 删除历史条目。语义相似度只用于召回可能重复的条目，不能单独触发合并；已知条件冲突时保留不同条目，无法确认条件是否兼容时标记待核实。程序验证操作目标、stage、条件和来源属于当前允许范围后，才应用整理结果。若 Curator 输出无效、超时或来源校验失败，保留原知识库；该失败不得影响实验或正式评测。
+
+所有写操作在长期目录的进程锁内完成：读取最新 `revision` → 校验候选和来源 → 形成完整的新文档 → 写入同目录临时文件并同步 → 原子替换 `knowledge.json`。revision 用于发现过期写入，避免并发实验基于旧快照覆盖较新知识。替换前保留旧内容；只有新文档完全通过校验才发布。大规模并发时仍以锁串行化发布。
+
+单文件会使每次更新都重写整个知识库，版本历史增长也会增加序列化和写入成本。首版接受这一取舍；当文件大小或写入耗时达到后续定义的上限时，再评估拆分或数据库，不提前增加额外存储组件。实验原始快照仍按内容寻址保存在 `experiments/`，避免知识库膨胀成证据副本集合。
+
+迁移现有长期库时，先在锁内读取并校验所有 `lessons/<id>/current.json` 与 `versions/`，连同来源批次、冲突标记和历史版本转换为 `knowledge.json`。校验条目数、稳定 ID、版本摘要、来源集合和冲突关系后，再将读取入口切换到新文件；迁移保持可重复执行，并在切换失败时继续使用旧布局。切换完成后，现有 lesson 文件不再作为权威存储，实验档案不迁移、不删除。
+
+### 开发实施与验收
+
+首版已按“数据契约 → 存储与兼容 → 整理发布 → 检索反馈 → 验收切换”完成。当前单测覆盖 schema、迁移、五种 Curator 决策、条件冲突、版本、反馈幂等、revision 冲突和旧短期记忆兼容；`experiments/` 的快照与证据布局保持不变。
+
+| 阶段 | 工作内容 | 验收条件 | 状态 |
+| --- | --- | --- |
+| 1. 固定 schema 和分类注册表 | 定义 `knowledge.json` 顶层、lesson 当前内容与版本结构；实现带 `category_schema_version` 的两级枚举校验；定义 source、lifecycle 和 usage feedback 字段。 | 合法类别组合可读写；非法 category/subcategory、版本、来源和状态被拒绝；现有检索所需字段均能从新 schema 读取。 | 已完成 |
+| 2. 实现单文件 Store 和兼容迁移 | 增加统一读写入口；迁移旧 `lessons/<id>/current.json`、`versions/`、来源批次及冲突信息；采用锁、revision 检查、临时文件和原子替换。新文件存在时以其为唯一权威；首次读取或写入时在锁内导入旧库。旧文件保留为只读迁移材料，不双写。 | 重复迁移幂等；迁移前后 lesson ID、当前版本、历史摘要、来源集合、证据状态和冲突关系一致；中断或校验失败不覆盖旧库；并发更新不丢记录。 | 已完成 |
+| 3. 接入 Curator 整理 | 保持现有 `long_term_experience` Agent 负责从实验证据提炼候选；新增 Curator 调用，输入候选及其允许来源、相关旧条目和有限分类表，输出 `ADD`、`ATTACH_EVIDENCE`、`REFINE`、`KEEP_SEPARATE` 或 `NOOP`。程序校验并执行操作。 | 同内容新来源幂等追加；修订生成新版本；条件冲突不合并；未知/无效操作、Agent 超时或来源越权不改变知识库，且不改变实验结果。 | 已完成 |
+| 4. 迁移检索和注入 | `retrieve()` 从 Store 读取条目；沿用 stage、已知条件冲突、关键词重合和预算规则；输出 category/subcategory、lifecycle status、evidence status、当前版本和来源。必要时增加分类过滤，但分类不能替代条件匹配。 | 新旧库在未执行整理变更时产生等价检索结果；未知条件仍标记待核实；超出注入预算时保持既有上限；旧版会话仍可读取。 | 已完成 |
+| 5. 记录使用反馈 | Agent 在阶段批次总结中引用实际收到的 lesson ID/version，给出采用或放弃理由与支持、限制或反驳反馈；程序从来源受限的总结中归并 usage feedback，并保留反馈来源。 | 重复回调不重复计数；未注入条目不能被计为使用；反馈计数不增加独立实验数、不自动提升 evidence status；版本变化后反馈仍指向原版本。 | 已完成 |
+| 6. 测试、观测和切换 | 已补 Store、迁移、Curator 操作、检索和反馈单测；启用 `knowledge.json` 写入，旧目录只读保留。 | Co-RSI 记忆单测通过；迁移和整理失败不覆盖旧知识，长期记忆失败不改变正式评测或晋级。完整实验运行仍需配置 Co-RSI 外部运行环境。 | 本地单测通过；完整实验待环境验证 |
+
+实现边界：阶段 3 失败时跳过本次长期知识发布，不回退到未经 Curator 检查的自动合并；实验档案仍照常归档。阶段 5 可以晚于单文件迁移上线，不阻塞基础 Store 与 Curator 首版。阶段 6 的旧文件清理不包含在首次切换中，待迁移稳定后单独决定。
 
 ## 兼容和迁移
 

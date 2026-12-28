@@ -278,9 +278,39 @@ class ExperienceManager:
             if exit_code:
                 raise ValueError(f"Long-term experience extraction failed: {reason}")
             candidates = json.loads((archive / "outputs" / "lessons.json").read_text(encoding="utf-8"))
-            lesson_ids = store.publish_candidates(
-                candidates, document, experiment_id=archived["experiment_id"],
-                snapshot_sha256=archived["sha256"],
+            curation = store.curation_context(candidates)
+            injected_lessons = LongTermMemory.injected_lessons(document, archived["experiment_id"])
+            curation_archive = self.output / "chat" / "long_term_curation" / archived["sha256"]
+            curation_input = json.dumps({
+                "experiment_id": archived["experiment_id"],
+                "snapshot_sha256": archived["sha256"],
+                "base_revision": curation["base_revision"],
+                "allowed_source_record_ids": sorted(LongTermMemory.source_record_ids(
+                    document, archived["experiment_id"],
+                )),
+                "category_schema_version": 1,
+                "allowed_categories": LongTermMemory.category_schema(),
+                "candidates": candidates,
+                "existing_lessons": curation["lessons"],
+                "injected_lessons": injected_lessons,
+                "experiment": document,
+            }, ensure_ascii=False, indent=2)
+            exit_code, reason = run_agent(
+                self.output, curation_input, archive=curation_archive, role="long_term_curator",
+                user_prompt=user_prompt, timeout=300, variables={"experience": []},
+            )
+            if exit_code:
+                raise ValueError(f"Long-term curation failed: {reason}")
+            curation_result = json.loads(
+                (curation_archive / "outputs" / "curation.json").read_text(encoding="utf-8"),
+            )
+            if (not isinstance(curation_result, dict)
+                    or set(curation_result) != {"operations", "feedback"}):
+                raise ValueError("Long-term curator output has invalid fields")
+            lesson_ids = store.apply_curation(
+                candidates, curation_result["operations"], document, experiment_id=archived["experiment_id"],
+                snapshot_sha256=archived["sha256"], expected_revision=curation["base_revision"],
+                feedback=curation_result["feedback"], injected_lessons=injected_lessons,
             )
             store.mark_summarized(archived["experiment_id"], archived["sha256"], lesson_ids)
             self.progress.write("long_term_memory", "summarized", experiment_id=archived["experiment_id"],

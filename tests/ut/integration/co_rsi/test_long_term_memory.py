@@ -87,10 +87,18 @@ class LongTermMemoryTest(unittest.TestCase):
         source_document = document or _document(experiment_id)
         path.write_text(json.dumps(source_document), encoding="utf-8")
         archived = self.store.archive_experiment(path)
-        return self.store.publish_candidates(
-            [candidate], source_document, experiment_id=archived["experiment_id"],
-            snapshot_sha256=archived["sha256"],
-        )
+        operations = [{"type": "ADD", "candidate_index": 0, "category": "general",
+                       "subcategory": "unclassified", "reason": "Test candidate is new."}]
+        while True:
+            state = self.store.curation_context([candidate])
+            try:
+                return self.store.apply_curation(
+                    [candidate], operations, source_document, experiment_id=archived["experiment_id"],
+                    snapshot_sha256=archived["sha256"], expected_revision=state["base_revision"],
+                )
+            except ValueError as error:
+                if "changed during curation" not in str(error):
+                    raise
 
     def test_archive_is_idempotent_and_copies_hashed_evidence(self):
         experiment = self.root / "experiment"
@@ -130,10 +138,17 @@ class LongTermMemoryTest(unittest.TestCase):
             path = source_dir / "experiment-a.json"
             path.write_text(json.dumps(document), encoding="utf-8")
             archived = self.store.archive_experiment(path)
-            self.store.publish_candidates([valid, invalid], document, experiment_id=archived["experiment_id"],
-                                          snapshot_sha256=archived["sha256"])
+            state = self.store.curation_context([valid, invalid])
+            operations = [
+                {"type": "ADD", "candidate_index": index, "category": "general",
+                 "subcategory": "unclassified", "reason": "Test candidate."}
+                for index in range(2)
+            ]
+            self.store.apply_curation([valid, invalid], operations, document,
+                                      experiment_id=archived["experiment_id"], snapshot_sha256=archived["sha256"],
+                                      expected_revision=state["base_revision"])
 
-        self.assertEqual(list((self.root / "memory" / "lessons").glob("*/current.json")), [])
+        self.assertEqual(json.loads((self.root / "memory" / "knowledge.json").read_text())["lessons"], [])
 
     def test_lesson_sources_are_deduplicated_and_independent_runs_are_counted(self):
         document_a = _document("experiment-a")
@@ -143,21 +158,29 @@ class LongTermMemoryTest(unittest.TestCase):
         source_a = source_dir / "experiment-a.json"
         source_a.write_text(json.dumps(document_a), encoding="utf-8")
         archived_a = self.store.archive_experiment(source_a)
-        first = self.store.publish_candidates([candidate_a], document_a, experiment_id="experiment-a",
-                                              snapshot_sha256=archived_a["sha256"])
-        self.store.publish_candidates([candidate_a], document_a, experiment_id="experiment-a",
-                                      snapshot_sha256=archived_a["sha256"])
+        state = self.store.curation_context([candidate_a])
+        add = [{"type": "ADD", "candidate_index": 0, "category": "general",
+                "subcategory": "unclassified", "reason": "First independent experiment."}]
+        first = self.store.apply_curation([candidate_a], add, document_a, experiment_id="experiment-a",
+                                          snapshot_sha256=archived_a["sha256"],
+                                          expected_revision=state["base_revision"])
+        state = self.store.curation_context([candidate_a])
+        attach = [{"type": "ATTACH_EVIDENCE", "candidate_index": 0, "target_id": first[0],
+                   "reason": "The second record has the same lesson identity."}]
+        self.store.apply_curation([candidate_a], attach, document_a, experiment_id="experiment-a",
+                                  snapshot_sha256=archived_a["sha256"], expected_revision=state["base_revision"])
         candidate_b = _lesson("experiment-b")
         self.publish("experiment-b", candidate_b)
-        record = json.loads((self.root / "memory" / "lessons" / first[0] / "current.json").read_text())
+        record = next(item for item in json.loads((self.root / "memory" / "knowledge.json").read_text())["lessons"]
+                      if item["id"] == first[0])
 
         self.assertEqual(record["independent_experiment_count"], 2)
         self.assertEqual(record["evidence_status"], "candidate")
         self.assertEqual(len(record["source_record_ids"]), 2)
-        self.assertEqual(len(record["source_snapshots"]), 2)
-        self.assertTrue(all(len(digest) == 64 for digest in record["source_snapshots"]))
+        self.assertEqual(len({item["snapshot_sha256"] for item in record["source_batches"]}), 2)
+        self.assertTrue(all(len(item["snapshot_sha256"]) == 64 for item in record["source_batches"]))
         self.assertEqual(len(record["source_batches"]), 2)
-        self.assertEqual(record["version"], 2)
+        self.assertEqual(record["current_version"], 1)
 
     def test_retrieval_filters_stage_and_known_condition_mismatches(self):
         self.publish("experiment-a", _lesson("experiment-a"))
@@ -185,10 +208,9 @@ class LongTermMemoryTest(unittest.TestCase):
 
     def test_retrieval_omits_lessons_without_a_valid_source_snapshot(self):
         self.publish("experiment-a", _lesson("experiment-a"))
-        lesson_path = next((self.root / "memory" / "lessons").glob("*/current.json"))
-        lesson = json.loads(lesson_path.read_text(encoding="utf-8"))
+        lesson = json.loads((self.root / "memory" / "knowledge.json").read_text(encoding="utf-8"))["lessons"][0]
         snapshot = (self.root / "memory" / "experiments" / "experiment-a" / "snapshots"
-                    / f"{lesson['source_snapshots'][0]}.json")
+                    / f"{lesson['source_batches'][0]['snapshot_sha256']}.json")
         snapshot.unlink()
 
         retrieved = self.store.retrieve("optimize", {"environment": {"hardware": {"device": "H100"}}})
@@ -225,7 +247,7 @@ class LongTermMemoryTest(unittest.TestCase):
         second = _lesson("experiment-b", action="Reduce synchronization points.")
         self.publish("experiment-a", first)
         self.publish("experiment-b", second)
-        lessons = [json.loads(path.read_text()) for path in (self.root / "memory" / "lessons").glob("*/current.json")]
+        lessons = json.loads((self.root / "memory" / "knowledge.json").read_text())["lessons"]
 
         self.assertEqual(len(lessons), 2)
         self.assertTrue(all(len(item["conflicts_with"]) == 1 for item in lessons))
@@ -236,7 +258,7 @@ class LongTermMemoryTest(unittest.TestCase):
                          conditions={"environment.hardware.device": "A100"})
         self.publish("experiment-a", first)
         self.publish("experiment-b", second)
-        lessons = [json.loads(path.read_text()) for path in (self.root / "memory" / "lessons").glob("*/current.json")]
+        lessons = json.loads((self.root / "memory" / "knowledge.json").read_text())["lessons"]
 
         self.assertTrue(all(item["conflicts_with"] == [] for item in lessons))
 
@@ -247,30 +269,211 @@ class LongTermMemoryTest(unittest.TestCase):
         digest = manifest["latest_snapshot"]
         document = _document("experiment-a")
         document["memories"][0]["actual"] = "different result"
+        state = self.store.curation_context([candidate])
+        operation = [{"type": "ADD", "candidate_index": 0, "category": "general",
+                     "subcategory": "unclassified", "reason": "Test candidate."}]
         with self.assertRaisesRegex(ValueError, "does not match"):
-            self.store.publish_candidates([candidate], document, experiment_id="experiment-a",
-                                          snapshot_sha256=digest)
+            self.store.apply_curation([candidate], operation, document, experiment_id="experiment-a",
+                                      snapshot_sha256=digest, expected_revision=state["base_revision"])
         snapshot = self.store.experiments / "experiment-a" / "snapshots" / f"{digest}.json"
         snapshot.write_text("corrupt")
         with self.assertRaisesRegex(ValueError, "does not match"):
-            self.store.publish_candidates([candidate], _document("experiment-a"), experiment_id="experiment-a",
-                                          snapshot_sha256=digest)
+            self.store.apply_curation([candidate], operation, _document("experiment-a"),
+                                      experiment_id="experiment-a", snapshot_sha256=digest,
+                                      expected_revision=state["base_revision"])
 
     def test_concurrent_publication_preserves_both_experiment_sources(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda identity: self.publish(identity, _lesson(identity)),
                                     ["experiment-a", "experiment-b"]))
         self.assertEqual(results[0], results[1])
-        record = json.loads((self.store.lessons / results[0][0] / "current.json").read_text())
+        knowledge = json.loads(self.store.knowledge_path.read_text(encoding="utf-8"))
+        record = next(item for item in knowledge["lessons"] if item["id"] == results[0][0])
         self.assertEqual(record["independent_experiment_count"], 2)
         self.assertEqual(len(record["source_batches"]), 2)
+
+    def test_new_publication_uses_one_knowledge_file_and_valid_taxonomy(self):
+        lesson_id = self.publish("experiment-a", _lesson("experiment-a"))[0]
+
+        self.assertTrue(self.store.knowledge_path.is_file())
+        self.assertFalse(self.store.lessons.exists())
+        knowledge = json.loads(self.store.knowledge_path.read_text(encoding="utf-8"))
+        lesson = next(item for item in knowledge["lessons"] if item["id"] == lesson_id)
+        self.assertEqual((lesson["category"], lesson["subcategory"]), ("general", "unclassified"))
+        self.assertEqual(lesson["usage_feedback"], {"helpful": 0, "harmful": 0, "events": []})
+
+    def test_legacy_lesson_tree_migrates_idempotently_with_full_version_history(self):
+        lesson = _lesson("experiment-a")
+        lesson_id = "legacy-lesson"
+        source_batch = self.store._source_batch("experiment-a", "a" * 64, lesson["source_record_ids"])
+        old = {
+            "id": lesson_id, "version": 2, **{field: lesson[field] for field in MEMORY.LESSON_FIELDS},
+            "source_record_ids": lesson["source_record_ids"], "source_snapshots": ["a" * 64],
+            "source_batches": [source_batch], "independent_experiment_count": 1,
+            "evidence_status": "candidate", "conflicts_with": [], "history": [
+                {"version": 1, "sha256": "b" * 64},
+            ], "content_sha256": "c" * 64,
+        }
+        directory = self.store.lessons / lesson_id
+        (directory / "versions").mkdir(parents=True)
+        (directory / "versions/v0001.json").write_text(json.dumps({**old, "version": 1}), encoding="utf-8")
+        (directory / "versions/v0002.json").write_text(json.dumps(old), encoding="utf-8")
+        (directory / "current.json").write_text(json.dumps(old), encoding="utf-8")
+
+        first = self.store._load_knowledge()
+        second = self.store._load_knowledge()
+
+        self.assertEqual(first, second)
+        self.assertEqual(first["lessons"][0]["current_version"], 2)
+        self.assertEqual([item["current_version"] for item in first["lessons"][0]["versions"]], [1])
+        self.assertEqual(first["lessons"][0]["category"], "general")
+        self.assertTrue((directory / "current.json").is_file())
+
+    def test_curator_refine_creates_full_version_and_rejects_stale_revision(self):
+        first = _lesson("experiment-a")
+        lesson_id = self.publish("experiment-a", first)[0]
+        second = _lesson("experiment-b")
+        second["observations"] = "An independent run reproduced the launch reduction under the same conditions."
+        source_path = self.root / "sources/experiment-b.json"
+        source_path.write_text(json.dumps(_document("experiment-b")), encoding="utf-8")
+        archived = self.store.archive_experiment(source_path)
+        state = self.store.curation_context([second])
+        content = {field: second[field] for field in MEMORY.LESSON_FIELDS}
+        operation = {
+            "type": "REFINE", "candidate_index": 0, "target_id": lesson_id,
+            "category": "performance_optimization", "subcategory": "operator_fusion",
+            "content": content, "reason": "Independent evidence refines the observation.",
+        }
+        result = self.store.apply_curation(
+            [second], [operation], _document("experiment-b"), experiment_id="experiment-b",
+            snapshot_sha256=archived["sha256"], expected_revision=state["base_revision"],
+        )
+        self.assertEqual(result, [lesson_id])
+        current = self.store._load_knowledge()["lessons"][0]
+        self.assertEqual(current["current_version"], 2)
+        self.assertEqual(len(current["versions"]), 1)
+        self.assertIn("independent run", current["observations"])
+        self.assertEqual(current["category"], "performance_optimization")
+        self.assertEqual(current["independent_experiment_count"], 2)
+        with self.assertRaisesRegex(ValueError, "changed during curation"):
+            self.store.apply_curation(
+                [], [], _document("experiment-b"), experiment_id="experiment-b",
+                snapshot_sha256=archived["sha256"], expected_revision=state["base_revision"],
+            )
+
+    def test_keep_separate_creates_related_lesson_and_rejects_unknown_category(self):
+        first_id = self.publish("experiment-a", _lesson("experiment-a"))[0]
+        candidate = _lesson("experiment-b", action="Use a different kernel strategy.")
+        document = _document("experiment-b")
+        path = self.root / "sources/experiment-b.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        archived = self.store.archive_experiment(path)
+        state = self.store.curation_context([candidate])
+        operation = [{
+            "type": "KEEP_SEPARATE", "candidate_index": 0, "related_id": first_id,
+            "category": "performance_optimization", "subcategory": "kernel_optimization",
+            "reason": "The measured kernel path and required conditions differ.",
+        }]
+        second_id = self.store.apply_curation(
+            [candidate], operation, document, experiment_id="experiment-b", snapshot_sha256=archived["sha256"],
+            expected_revision=state["base_revision"],
+        )[0]
+        lessons = self.store._load_knowledge()["lessons"]
+        second = next(item for item in lessons if item["id"] == second_id)
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual(second["related_lessons"], [first_id])
+
+        invalid = [{**operation[0], "category": "performance_optimization", "subcategory": "made_up"}]
+        state = self.store.curation_context([candidate])
+        with self.assertRaisesRegex(ValueError, "Unsupported lesson category"):
+            self.store.apply_curation(
+                [candidate], invalid, document, experiment_id="experiment-b", snapshot_sha256=archived["sha256"],
+                expected_revision=state["base_revision"],
+            )
+
+    def test_add_with_same_identity_but_different_observation_keeps_both_lessons(self):
+        original = _lesson("experiment-a")
+        original_id = self.publish("experiment-a", original)[0]
+        revised = _lesson("experiment-b")
+        revised["observations"] = "A different measurement was observed under a narrower workload."
+        document = _document("experiment-b")
+        path = self.root / "sources/experiment-b.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        archived = self.store.archive_experiment(path)
+        state = self.store.curation_context([revised])
+        operation = [{"type": "ADD", "candidate_index": 0, "category": "general",
+                      "subcategory": "unclassified", "reason": "The observation is distinct."}]
+
+        new_id = self.store.apply_curation(
+            [revised], operation, document, experiment_id="experiment-b", snapshot_sha256=archived["sha256"],
+            expected_revision=state["base_revision"],
+        )[0]
+        lessons = self.store._load_knowledge()["lessons"]
+
+        self.assertNotEqual(new_id, original_id)
+        self.assertEqual(len(lessons), 2)
+
+    def test_noop_preserves_knowledge_revision(self):
+        candidate = _lesson("experiment-a")
+        path = self.root / "sources/experiment-a.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(_document("experiment-a")), encoding="utf-8")
+        archived = self.store.archive_experiment(path)
+        state = self.store.curation_context([candidate])
+        operation = [{"type": "NOOP", "candidate_index": 0, "reason": "The candidate adds no reliable knowledge."}]
+
+        result = self.store.apply_curation(
+            [candidate], operation, _document("experiment-a"), experiment_id="experiment-a",
+            snapshot_sha256=archived["sha256"], expected_revision=state["base_revision"],
+        )
+
+        self.assertEqual(result, [])
+        self.assertEqual(self.store._load_knowledge()["revision"], state["base_revision"])
+
+    def test_usage_feedback_requires_an_injected_version_and_is_idempotent(self):
+        lesson_id = self.publish("experiment-a", _lesson("experiment-a"))[0]
+        chat = self.root / "chat/optimize/session-b"
+        chat.mkdir(parents=True)
+        (chat / "memory-context.json").write_text(json.dumps({
+            "long_term": [{"id": lesson_id, "version": 1}],
+        }), encoding="utf-8")
+        document = _document("experiment-b")
+        memory = dict(
+            memory_id="experiment-b:attempt:attempt-0", type="attempt", experiment_id="experiment-b",
+            run_id="run-experiment-b", attempt_id="attempt-0", status="promoted", started_at=None,
+            duration_s=1.0, parent_id="parent-0", candidate_id="candidate-0", result_summary="passed",
+            sources=[{"stage": "optimize", "chat": str(chat)}], evidence={},
+            **{field: "Observed this lesson in the attempt." for field in MEMORY.SHORT_TERM_KNOWLEDGE_FIELDS},
+        )
+        document["memories"] = [memory]
+        source_path = self.root / "sources/experiment-b.json"
+        source_path.write_text(json.dumps(document), encoding="utf-8")
+        archived = self.store.archive_experiment(source_path)
+        injected = self.store.injected_lessons(document, "experiment-b")
+        state = self.store.curation_context([])
+        feedback = [{
+            "lesson_id": lesson_id, "lesson_version": 1, "source_record_id": injected[0]["source_record_id"],
+            "outcome": "helpful", "reason": "The optimization probe followed this advice and confirmed the mechanism.",
+        }]
+        for _ in range(2):
+            state = self.store.curation_context([])
+            self.store.apply_curation(
+                [], [], document, experiment_id="experiment-b", snapshot_sha256=archived["sha256"],
+                expected_revision=state["base_revision"], feedback=feedback, injected_lessons=injected,
+            )
+        usage = self.store._load_knowledge()["lessons"][0]["usage_feedback"]
+        self.assertEqual(usage["helpful"], 1)
+        self.assertEqual(len(usage["events"]), 1)
+        invalid = [{**feedback[0], "lesson_version": 2}]
+        with self.assertRaisesRegex(ValueError, "injected lesson"):
+            self.store.validate_usage_feedback(invalid, injected)
 
     def test_non_finite_conditions_are_rejected_before_publication(self):
         lesson = _lesson("experiment-a")
         lesson["conditions"] = {"workload.seq": float("nan")}
         with self.assertRaises(ValueError):
             self.publish("experiment-a", lesson)
-        self.assertEqual(list(self.store.lessons.glob("*/current.json")), [])
+        self.assertEqual(json.loads(self.store.knowledge_path.read_text())["lessons"], [])
 
     def test_summary_state_is_attached_to_archived_snapshot(self):
         path = self.root / "experience.json"
