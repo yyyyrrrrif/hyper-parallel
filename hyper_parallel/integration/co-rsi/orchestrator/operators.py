@@ -23,7 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
-from corsi.adapters.workers.agentic.workspace import scan, staging
+from corsi.adapters.workers.agentic.workspace import staging
 from corsi.contracts.interfaces import DiagnoseOperator, GateOperator
 from corsi.contracts.models import Decision, DiagnosisReport
 from corsi.contracts.validation import InvalidOperatorOutput, OperatorConfigurationError
@@ -99,7 +99,7 @@ class PerformanceDiagnoser(DiagnoseOperator):
                 "Diagnosis requires this parent's Train feedback")
         archive = self.archive_root / str(uuid4())
         files = dict(parent.files)
-        # 临时工作区仅提供源码阅读，诊断报告直接交付到独立会话目录。
+        # 临时工作区允许诊断过程写入临时文件，正式诊断报告仍直接交付到独立会话目录。
         with staging(files, self.max_product_bytes) as (_, workspace, _):
             evidence = json.dumps(encode(dict(rollout=rollout, inputs=dict(ctx.inputs))), ensure_ascii=False, indent=2)
             prompt = (
@@ -118,7 +118,6 @@ class PerformanceDiagnoser(DiagnoseOperator):
             )
             if exit_code:
                 raise InvalidOperatorOutput(f"Diagnosis failed: {archive}; see stderr.log")
-            require(scan(workspace, self.max_product_bytes) == files, "Diagnosis modified source files")
         report = read_regular(archive, "outputs/reports/diagnosis.md").decode("utf-8")
         return DiagnosisReport(parent.snapshot_id, report)
 

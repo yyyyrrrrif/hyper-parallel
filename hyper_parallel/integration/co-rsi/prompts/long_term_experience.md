@@ -8,7 +8,7 @@
 
 每个候选聚焦一个明确问题，说明问题、适用阶段、精确条件、可执行操作、机制及其确定性、实际观察和局限。未知的模型、环境、硬件、软件、布局或 workload 条件要保留为未知或待核实。只有有独立实验来源的复现才能支持扩大结论；本实验的所有来源必须从 `allowed_source_record_ids` 中选择，不得自造来源。
 
-`conditions` 的键使用 `experience.context` 中的路径，可使用点分路径，例如 `environment.hardware.device`、`model.family`、`model.architecture`、`model.name`、`model.parameter_scale.parameters`、`workload.seq`；不得凭猜测填充值。优先使用 `model.family` 描述可迁移的同系列经验；具体模型名和规模用于说明经验原始验证范围，不自动代表其他规模不适用。只生成候选，不修改 `experience.json`、源码、正式评测或最终经验库。后续 Curator 会根据本实验候选与已有条目生成整理操作，程序校验后负责版本化发布；没有可靠经验时输出 `[]`。
+`conditions` 的键使用 `experience.context` 中的路径，可使用点分路径，例如 `environment.hardware.device`、`model.family`、`model.architecture`、`model.name`、`model.parameter_scale.parameters`、`workload.seq`；不得凭猜测填充值。硬件条件只引用 `environment.hardware.device` 的原始字符串，程序会在发布和检索时归一化为结构化指纹（vendor/model/dies_per_chip/hbm_per_die/dies_per_node），不得手工拆分、改写或猜测设备参数。优先使用 `model.family` 描述可迁移的同系列经验；具体模型名和规模用于说明经验原始验证范围，不自动代表其他规模不适用。只生成候选，不修改 `experience.json`、源码、正式评测或最终经验库。后续 Curator 会根据本实验候选与已有条目生成整理操作，程序校验后负责版本化发布；没有可靠经验时输出 `[]`。
 
 ## 产物
 

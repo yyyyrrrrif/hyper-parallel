@@ -67,8 +67,8 @@ LESSON_CURATION_TYPES = {"ADD", "ATTACH_EVIDENCE", "REFINE", "KEEP_SEPARATE", "N
 # Model identity and hardware/software compatibility stay hard. Model aliases and scale
 # are advisory so a family-level lesson can transfer to a larger sibling model.
 TRANSFERABLE_CONDITION_PREFIXES = (
-    "model.name", "model.path", "model.parameter_scale", "model.parameter_count", "model.num_parameters",
-    "model.num_layers", "model.hidden_size", "model.intermediate_size", "workload.",
+    "model.family", "model.name", "model.path", "model.parameter_scale", "model.parameter_count",
+    "model.num_parameters", "model.num_layers", "model.hidden_size", "model.intermediate_size", "workload.",
 )
 MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
 MAX_EVIDENCE_TOTAL_BYTES = 40 * 1024 * 1024
@@ -185,6 +185,73 @@ def _known(value: object) -> bool:
     return True
 
 
+_FINGERPRINT_FIELDS = ("vendor", "model", "dies_per_chip", "hbm_per_die", "dies_per_node")
+
+
+def _hardware_fingerprint(value: object) -> dict:
+    """Return a stable structured identity for free-text or structured hardware."""
+    if isinstance(value, dict):
+        fingerprint = {field: value[field] for field in _FINGERPRINT_FIELDS if _known(value.get(field))}
+        if fingerprint:
+            return fingerprint
+        if _known(value.get("device")):
+            return _hardware_fingerprint(value["device"])
+        return {"device": _canonical(value)}
+    text = " ".join(str(value).split())
+    head = re.fullmatch(r"(?P<vendor>[^()]+?)\s+(?P<model>[^()]+?)(?:\s*\((?P<attrs>.*)\))?", text)
+    if head is None:
+        return {"device": text}
+    fingerprint = dict(
+        vendor=head.group("vendor").strip().casefold(),
+        model=head.group("model").strip().casefold(),
+    )
+    for part in (head.group("attrs") or "").split(","):
+        item = part.strip()
+        if not item:
+            continue
+        match = re.fullmatch(r"(\d+)\s*die(?:s)?\s*/\s*chip", item, re.IGNORECASE)
+        if match is not None:
+            fingerprint["dies_per_chip"] = int(match.group(1))
+            continue
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(GiB|GB)\s*HBM\s*/\s*die", item, re.IGNORECASE)
+        if match is not None:
+            number = float(match.group(1))
+            number_text = str(int(number)) if number.is_integer() else str(number)
+            fingerprint["hbm_per_die"] = f"{number_text}{match.group(2).casefold()}"
+            continue
+        match = re.fullmatch(r"(\d+)\s*die(?:s)?\s*/\s*node", item, re.IGNORECASE)
+        if match is not None:
+            fingerprint["dies_per_node"] = int(match.group(1))
+    return fingerprint
+
+
+def _fingerprint_conditions(conditions: dict) -> dict:
+    """Rewrite a legacy device condition into its structured fingerprint."""
+    flat = _flatten(conditions)
+    explicit = {}
+    legacy = None
+    for key, value in flat.items():
+        if key in ("environment.hardware.device", "environment.hardware.fingerprint"):
+            legacy = value
+        else:
+            explicit[key] = value
+    if legacy is None:
+        return explicit
+    derived = _flatten({"environment": {"hardware": {"fingerprint": _hardware_fingerprint(legacy)}}})
+    return {**derived, **explicit}
+
+
+def _context_with_fingerprint(context: dict) -> dict:
+    """Flatten context and expose the same fingerprint used by conditions."""
+    current = _flatten(context)
+    device = current.get("environment.hardware.device")
+    if _known(device):
+        derived = _flatten({"environment": {"hardware": {"fingerprint": _hardware_fingerprint(device)}}})
+        for key, value in derived.items():
+            current.setdefault(key, value)
+    return current
+
+
 def _condition_is_transferable(path: str) -> bool:
     """Return whether a condition mismatch can lower rank without excluding the lesson."""
     return any(path == prefix or path.startswith(prefix + ".") or (prefix.endswith(".") and path.startswith(prefix))
@@ -193,6 +260,8 @@ def _condition_is_transferable(path: str) -> bool:
 
 def _condition_value(context: dict, dotted_path: str) -> object:
     """Read one dotted condition path from a nested experiment context."""
+    if dotted_path in context:
+        return context[dotted_path]
     value: object = context
     for component in dotted_path.split("."):
         if not isinstance(value, dict) or component not in value:
@@ -203,6 +272,8 @@ def _condition_value(context: dict, dotted_path: str) -> object:
 
 def _condition_match(conditions: dict, context: dict) -> dict:
     """Separate hard conflicts from known-but-transferable condition differences."""
+    conditions = _fingerprint_conditions(conditions)
+    context = _context_with_fingerprint(context)
     hard_matched = 0
     transferable_matched = 0
     mismatches = []
@@ -621,8 +692,9 @@ class LongTermMemory:
             raise ValueError("Lesson source_record_ids must be non-empty")
         if len(source_ids) != len(set(source_ids)):
             raise ValueError("Lesson source_record_ids contains duplicates")
-        _canonical(lesson)
-        return {field: lesson[field] for field in LESSON_FIELDS} | {"source_record_ids": source_ids}
+        normalized = dict(lesson, conditions=_fingerprint_conditions(lesson["conditions"]))
+        _canonical(normalized)
+        return {field: normalized[field] for field in LESSON_FIELDS} | {"source_record_ids": source_ids}
 
     @staticmethod
     def _validate_lesson_record(lesson: dict) -> None:
@@ -789,7 +861,7 @@ class LongTermMemory:
         return {
             "problem": " ".join(lesson["problem"].casefold().split()),
             "applicable_stages": sorted(lesson["applicable_stages"]),
-            "conditions": lesson["conditions"],
+            "conditions": _fingerprint_conditions(lesson["conditions"]),
             "action": " ".join(lesson["action"].casefold().split()),
         }
 
@@ -1067,8 +1139,8 @@ class LongTermMemory:
                 right_problem = " ".join(right["problem"].casefold().split())
                 same_problem = left_problem == right_problem
                 overlapping = bool(set(left["applicable_stages"]) & set(right["applicable_stages"]))
-                left_conditions = _flatten(left.get("conditions", {}))
-                right_conditions = _flatten(right.get("conditions", {}))
+                left_conditions = _fingerprint_conditions(left.get("conditions", {}))
+                right_conditions = _fingerprint_conditions(right.get("conditions", {}))
                 incompatible = any(
                     _known(left_value) and _known(right_conditions[key])
                     and _canonical(left_value) != _canonical(right_conditions[key])
@@ -1083,6 +1155,7 @@ class LongTermMemory:
 
     def retrieve(self, stage: Optional[str], context: dict, query: str = "") -> list[dict]:
         """Retrieve stage-compatible lessons whose known conditions do not conflict."""
+        context = _context_with_fingerprint(context)
         terms = _query_terms(query + " " + _canonical(context))
         ranked = []
         knowledge = self._load_knowledge()
@@ -1106,7 +1179,8 @@ class LongTermMemory:
                     available_batches.append(batch)
             if source_batches and not available_batches:
                 continue
-            condition_match = _condition_match(lesson.get("conditions", {}), context)
+            conditions = _fingerprint_conditions(lesson.get("conditions", {}))
+            condition_match = _condition_match(conditions, context)
             if not condition_match["compatible"]:
                 continue
             body = " ".join(str(lesson.get(key, "")) for key in ("problem", "action", "mechanism", "observations"))
@@ -1119,7 +1193,7 @@ class LongTermMemory:
                 "id": lesson["id"], "version": lesson["current_version"],
                 "category": lesson["category"], "subcategory": lesson["subcategory"],
                 "lifecycle_status": lesson["lifecycle_status"], "problem": lesson["problem"],
-                "applicable_stages": lesson["applicable_stages"], "conditions": lesson["conditions"],
+                "applicable_stages": lesson["applicable_stages"], "conditions": conditions,
                 "condition_match": condition_match["status"],
                 "condition_mismatches": condition_match["mismatches"],
                 "unverified_conditions": condition_match["unverified"],

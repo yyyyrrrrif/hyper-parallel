@@ -224,20 +224,70 @@ class LongTermMemoryTest(unittest.TestCase):
         ])
         self.assertEqual(retrieved[0]["condition_mismatches"][0]["expected"], "SmolLM2-360M")
 
-    def test_hard_model_family_and_hardware_conflicts_still_filter(self):
+    def test_model_family_mismatch_is_kept_as_transferable(self):
+        lesson = _lesson("experiment-a", conditions={
+            "model.family": "smollm", "model.architecture": "DecoderArchitecture",
+        })
+        self.publish("experiment-a", lesson)
+
+        retrieved = self.store.retrieve("optimize", {"model": {
+            "family": "qwen", "architecture": "DecoderArchitecture",
+        }})
+
+        self.assertEqual(len(retrieved), 1)
+        self.assertEqual(retrieved[0]["condition_match"], "transferable")
+        self.assertEqual(retrieved[0]["condition_mismatches"], [{
+            "path": "model.family", "expected": "smollm", "actual": "qwen",
+        }])
+
+    def test_model_family_difference_transfers_but_hardware_conflict_filters(self):
         lesson = _lesson("experiment-a", conditions={
             "model.family": "smollm", "environment.hardware.device": "H100",
             "model.name": "SmolLM2-360M",
         })
         self.publish("experiment-a", lesson)
 
-        different_family = self.store.retrieve("optimize", {"model": {"family": "llama", "name": "Llama-1B"},
-                                                            "environment": {"hardware": {"device": "H100"}}})
         different_hardware = self.store.retrieve("optimize", {"model": {"family": "smollm"},
-                                                              "environment": {"hardware": {"device": "A100"}}})
+                                                              "environment": {"hardware": {"fingerprint": {
+                                                                  "device": "A100",
+                                                              }}}})
 
-        self.assertEqual(different_family, [])
         self.assertEqual(different_hardware, [])
+
+    def test_equivalent_hardware_device_spellings_match_via_structured_fingerprint(self):
+        lesson = _lesson("experiment-a", conditions={
+            "environment.hardware.device": "Ascend 910B4 (1 die/chip, 32 GiB HBM/die, 8 dies/node)",
+        })
+        self.publish("experiment-a", lesson)
+
+        retrieved = self.store.retrieve("optimize", {
+            "environment": {"hardware": {"device": "Ascend 910B4 (1 die/chip, 32GiB HBM/die, 8 dies/node)"}},
+        })
+
+        self.assertEqual(len(retrieved), 1)
+        self.assertEqual(retrieved[0]["condition_match"], "matched")
+        conditions = retrieved[0]["conditions"]
+        self.assertEqual(conditions["environment.hardware.fingerprint.vendor"], "ascend")
+        self.assertEqual(conditions["environment.hardware.fingerprint.model"], "910b4")
+        self.assertEqual(conditions["environment.hardware.fingerprint.dies_per_chip"], 1)
+        self.assertEqual(conditions["environment.hardware.fingerprint.hbm_per_die"], "32gib")
+        self.assertEqual(conditions["environment.hardware.fingerprint.dies_per_node"], 8)
+
+    def test_hardware_fingerprint_field_mismatches_still_filter(self):
+        lesson = _lesson("experiment-a", conditions={
+            "environment.hardware.device": "Ascend 910B4 (1 die/chip, 32 GiB HBM/die, 8 dies/node)",
+        })
+        self.publish("experiment-a", lesson)
+
+        for device in (
+            "Ascend 910B4 (2 dies/chip, 32 GiB HBM/die, 8 dies/node)",
+            "Ascend 910B4 (1 die/chip, 64 GiB HBM/die, 8 dies/node)",
+            "Ascend 910B5 (1 die/chip, 32 GiB HBM/die, 8 dies/node)",
+        ):
+            with self.subTest(device=device):
+                self.assertEqual(self.store.retrieve("optimize", {
+                    "environment": {"hardware": {"device": device}},
+                }), [])
 
     def test_retrieval_omits_lessons_without_a_valid_source_snapshot(self):
         self.publish("experiment-a", _lesson("experiment-a"))
