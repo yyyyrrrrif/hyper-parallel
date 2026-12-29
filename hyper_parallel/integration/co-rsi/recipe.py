@@ -95,7 +95,8 @@ def _search_operators(task, remaining, stage_timeout):
         backend="command",
         command=sys.executable,
         env=["CODEX_HOME", "CO_RSI_MEMORY_DIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "PYTHONPATH",
-             "PATH", "VIRTUAL_ENV", "PYTHONNOUSERSITE"],
+             "PATH", "VIRTUAL_ENV", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX",
+             "PYTEST_ADDOPTS", "RUFF_CACHE_DIR", "MYPY_CACHE_DIR", "COVERAGE_FILE"],
         args=["-m", "agent", str(chat / "optimize" / "{session_id}"), "performance_optimize", "{prompt_file}",
               task.constraints, objective],
     )

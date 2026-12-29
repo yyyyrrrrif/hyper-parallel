@@ -42,6 +42,24 @@ from prompts.checks import load_stage_experience
 from util import passed, require
 
 
+_RUNTIME_DIRS = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".cache",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache",
+}
+_RUNTIME_SUFFIXES = (".pyc", ".pyo", ".log", ".coverage")
+
+
+def _runtime_path(path: str) -> bool:
+    """Return whether a path is a generated runtime artifact."""
+    parts = path.split("/")
+    if any(part in _RUNTIME_DIRS for part in parts):
+        return True
+    if any(part == ".env" or (part.startswith(".env.") and part not in {".env.example", ".env.template"})
+           for part in parts):
+        return True
+    return parts[0] in {"logs", "runs"} or path.endswith(_RUNTIME_SUFFIXES)
+
+
 class ProfileRollout(CachedFailureSampler):
     """只复用仍可读取采集文件的成功评测。"""
 
@@ -137,6 +155,13 @@ class PerformanceOptimizer(AgenticMutator):
         args[2] = str(Path(args[2]).parent.parent / "baseline_repair" / "{session_id}")
         repair.config = dict(self.config, agent=dict(agent, args=args))
         return AgenticMutator.optimize(repair, candidate, diagnosis, ctx)
+
+    def prepare_delivery(self, candidate, before, after, state, log, ctx):
+        """Ignore newly generated caches while still rejecting real out-of-scope edits."""
+        return {
+            path: data for path, data in after.items()
+            if path in before or not _runtime_path(path)
+        }
 
     def history_prompt(self, ctx, state):
         """历史由程序填入 COMMON 的经验小节，不重复拼接框架历史。"""

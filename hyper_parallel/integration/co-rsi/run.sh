@@ -63,6 +63,13 @@ source "$workspace_root/env_codex.sh"
 # 编排代码与依赖使用同一 Python 版本，防止 Adapter 启动时混用标准库。
 export PYTHONPATH="$algorithm_dir:$framework_dir:$framework_dir/src"
 export PYTHONDONTWRITEBYTECODE=1
+# Keep generated Python/tool caches outside the agent workspace; the optimizer
+# rejects any newly created path that is not explicitly editable.
+export PYTHONPYCACHEPREFIX=/tmp/corsi-pycache
+export PYTEST_ADDOPTS="-p no:cacheprovider"
+export RUFF_CACHE_DIR=/tmp/corsi-ruff-cache
+export MYPY_CACHE_DIR=/tmp/corsi-mypy-cache
+export COVERAGE_FILE=/tmp/corsi-coverage
 
 exec "$python_bin" -u "$algorithm_dir/main.py" "$@"
 CONTAINER_SCRIPT
