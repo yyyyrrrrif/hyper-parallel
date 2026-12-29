@@ -267,11 +267,39 @@ class LongTermMemoryTest(unittest.TestCase):
         self.assertEqual(len(retrieved), 1)
         self.assertEqual(retrieved[0]["condition_match"], "matched")
         conditions = retrieved[0]["conditions"]
-        self.assertEqual(conditions["environment.hardware.fingerprint.vendor"], "ascend")
-        self.assertEqual(conditions["environment.hardware.fingerprint.model"], "910b4")
+        self.assertEqual(conditions["environment.hardware.fingerprint.hardware_id"], "huawei_ascend_910b4")
+        self.assertEqual(conditions["environment.hardware.fingerprint.vendor"], "huawei")
+        self.assertEqual(conditions["environment.hardware.fingerprint.model"], "ascend_910b4")
         self.assertEqual(conditions["environment.hardware.fingerprint.dies_per_chip"], 1)
         self.assertEqual(conditions["environment.hardware.fingerprint.hbm_per_die"], "32gib")
         self.assertEqual(conditions["environment.hardware.fingerprint.dies_per_node"], 8)
+
+    def test_registered_hardware_aliases_resolve_to_one_canonical_identity(self):
+        lesson = _lesson("experiment-a", conditions={
+            "environment.hardware.device": "huawei ascend 910b4",
+        })
+        self.publish("experiment-a", lesson)
+
+        for hardware in (
+            {"vendor": "huawei", "model": "ascend 910b4"},
+            {"vendor": "ascend", "model": "910b4"},
+            {"device": "Ascend 910B4"},
+        ):
+            with self.subTest(hardware=hardware):
+                retrieved = self.store.retrieve("optimize", {"environment": {"hardware": hardware}})
+                self.assertEqual(len(retrieved), 1)
+                conditions = retrieved[0]["conditions"]
+                self.assertEqual(conditions["environment.hardware.fingerprint.hardware_id"],
+                                 "huawei_ascend_910b4")
+                self.assertEqual(conditions["environment.hardware.fingerprint.vendor"], "huawei")
+                self.assertEqual(conditions["environment.hardware.fingerprint.model"], "ascend_910b4")
+
+    def test_unregistered_hardware_keeps_fallback_fingerprint(self):
+        fingerprint = MEMORY._hardware_fingerprint({"vendor": "mystery", "model": "x1"})
+
+        self.assertEqual(fingerprint["vendor"], "mystery")
+        self.assertEqual(fingerprint["model"], "x1")
+        self.assertNotIn("hardware_id", fingerprint)
 
     def test_hardware_fingerprint_field_mismatches_still_filter(self):
         lesson = _lesson("experiment-a", conditions={

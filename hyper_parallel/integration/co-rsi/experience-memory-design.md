@@ -184,7 +184,7 @@ Agent 按记录的 stage 区分本阶段历史与上游结论。上游记忆解�
 
 首版使用可复现的 JSON 条件匹配和关键词重合评分，不使用向量检索。条件匹配分为硬匹配与可迁移匹配：模型架构、硬件和软件等默认作为硬条件，已知冲突时过滤；模型家族、具体模型名、明确的参数规模及部分 workload 数值作为可迁移条件，冲突时保留条目并降低排序，注入结果需列出预期值与当前值。因此跨模型家族经验也能进入候选，例如 SmolLM 经验可作为低优先级参考提供给 Qwen；Agent 必须结合差异和 limitations 在当前实验验证，不能直接视作适用。缺失或未知值标为待核实。实验上下文从模型 `config.json` 读取 model type 和 architecture；只解析名称中显式声明的 M/B 规模后缀，不推断未提供的参数量。旧条目若只写具体 `model.name`，按可迁移差异处理，避免模型变化导致经验直接丢失。
 
-硬件条件由程序在发布和检索时归一化：`environment.hardware.device` 的原始字符串被解析为 `environment.hardware.fingerprint` 下的 vendor/model/dies_per_chip/hbm_per_die/dies_per_node，Agent 只提供原始设备字符串，不手工拆分或改写设备参数。等价写法（如空格或 HBM 单位书写差异）按同一指纹匹配；任一已知指纹字段冲突仍作为硬条件过滤，未知字段标为待核实。
+硬件条件由程序在发布和检索时归一化：`environment.hardware.device` 的原始字符串先经过代码内的标准硬件注册表和别名表，再写入 `environment.hardware.fingerprint` 下的 canonical `hardware_id`、vendor、model、family 及 dies_per_chip/hbm_per_die/dies_per_node 等能力字段。首批注册包含 `huawei_ascend_910b4`、`huawei_ascend_910b`、`huawei_ascend_910b3`、`huawei_ascend_910b5`、`nvidia_h100`、`nvidia_a100` 和 `nvidia_a800`。例如 `huawei + ascend 910b4`、`ascend + 910b4` 和 `Ascend 910B4` 都归一化为 `huawei_ascend_910b4`。Agent 只提供原始设备字符串，不手工拆分或改写设备参数；未注册设备保留 fallback fingerprint，不自动写入正式注册表。等价写法按同一 canonical identity 匹配；任一已知能力字段冲突仍作为硬条件过滤，未知字段标为待核实。
 
 检索结果上限为 8 条、12 KiB，保留适用条件、匹配状态、可迁移差异、证据摘要、限制、版本和来源定位。排序先看硬条件匹配，再优先软差异少、已知匹配多、待核实项少的条目，之后结合关键词和独立实验来源排序。预算只限制长期经验注入；不截断短期同名历史及其显式上游阶段历史。Agent 可以用长期经验调整方案优先级、选择探针和识别风险，但必须在本实验中验证适用性；长期经验不能替代源码、当前 Profile、精度验证或正式 Val。
 

@@ -186,17 +186,73 @@ def _known(value: object) -> bool:
 
 
 _FINGERPRINT_FIELDS = ("vendor", "model", "dies_per_chip", "hbm_per_die", "dies_per_node")
+HARDWARE_REGISTRY = {
+    "huawei_ascend_910b4": {
+        "vendor": "huawei", "model": "ascend_910b4", "family": "ascend_910",
+        "aliases": ("huawei ascend 910b4", "ascend 910b4", "huawei 910b4", "910b4"),
+    },
+    "huawei_ascend_910b": {
+        "vendor": "huawei", "model": "ascend_910b", "family": "ascend_910",
+        "aliases": ("huawei ascend 910b", "ascend 910b", "huawei 910b"),
+    },
+    "huawei_ascend_910b3": {
+        "vendor": "huawei", "model": "ascend_910b3", "family": "ascend_910",
+        "aliases": ("huawei ascend 910b3", "ascend 910b3", "huawei 910b3", "910b3"),
+    },
+    "huawei_ascend_910b5": {
+        "vendor": "huawei", "model": "ascend_910b5", "family": "ascend_910",
+        "aliases": ("huawei ascend 910b5", "ascend 910b5", "huawei 910b5", "910b5"),
+    },
+    "nvidia_h100": {
+        "vendor": "nvidia", "model": "h100", "family": "nvidia_hopper",
+        "aliases": ("nvidia h100", "h100", "h100 gpu"),
+    },
+    "nvidia_a100": {
+        "vendor": "nvidia", "model": "a100", "family": "nvidia_ampere",
+        "aliases": ("nvidia a100", "a100", "a100 gpu"),
+    },
+    "nvidia_a800": {
+        "vendor": "nvidia", "model": "a800", "family": "nvidia_ampere",
+        "aliases": ("nvidia a800", "a800", "a800 gpu"),
+    },
+}
 
 
-def _hardware_fingerprint(value: object) -> dict:
-    """Return a stable structured identity for free-text or structured hardware."""
+def _hardware_alias(value: object) -> str:
+    """Normalize a hardware label for exact lookup in the program registry."""
+    return re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
+
+
+def _registered_hardware(value: object) -> tuple[str, dict] | None:
+    """Resolve structured or free-text hardware through the standard registry."""
+    candidates = []
     if isinstance(value, dict):
-        fingerprint = {field: value[field] for field in _FINGERPRINT_FIELDS if _known(value.get(field))}
-        if fingerprint:
-            return fingerprint
-        if _known(value.get("device")):
-            return _hardware_fingerprint(value["device"])
-        return {"device": _canonical(value)}
+        vendor = value.get("vendor")
+        model = value.get("model")
+        device = value.get("device")
+        if _known(vendor) and _known(model):
+            candidates.extend((f"{vendor} {model}", f"{model} {vendor}", model))
+        if _known(device):
+            candidates.append(device)
+    else:
+        candidates.append(value)
+        parsed = _parse_hardware_text(value)
+        if _known(parsed.get("vendor")) and _known(parsed.get("model")):
+            candidates.extend((f"{parsed['vendor']} {parsed['model']}", parsed["model"]))
+    aliases = {
+        _hardware_alias(alias): (hardware_id, definition)
+        for hardware_id, definition in HARDWARE_REGISTRY.items()
+        for alias in definition["aliases"]
+    }
+    for candidate in candidates:
+        match = aliases.get(_hardware_alias(candidate))
+        if match is not None:
+            return match
+    return None
+
+
+def _parse_hardware_text(value: object) -> dict:
+    """Parse free-text attributes without deciding canonical vendor/model identity."""
     text = " ".join(str(value).split())
     head = re.fullmatch(r"(?P<vendor>[^()]+?)\s+(?P<model>[^()]+?)(?:\s*\((?P<attrs>.*)\))?", text)
     if head is None:
@@ -225,6 +281,26 @@ def _hardware_fingerprint(value: object) -> dict:
     return fingerprint
 
 
+def _hardware_fingerprint(value: object) -> dict:
+    """Return a registered or fallback structured identity for hardware."""
+    if isinstance(value, dict) and isinstance(value.get("fingerprint"), dict):
+        value = value["fingerprint"]
+    registered = _registered_hardware(value)
+    if registered is not None:
+        hardware_id, definition = registered
+        parsed = _parse_hardware_text(value.get("device") if isinstance(value, dict) and value.get("device")
+                                      else value)
+        return {"hardware_id": hardware_id, "vendor": definition["vendor"], "model": definition["model"],
+                "family": definition["family"],
+                **{field: parsed[field] for field in _FINGERPRINT_FIELDS[2:] if field in parsed}}
+    if isinstance(value, dict):
+        if _known(value.get("device")):
+            return _hardware_fingerprint(value["device"])
+        fingerprint = {field: value[field] for field in _FINGERPRINT_FIELDS if _known(value.get(field))}
+        return fingerprint or {"device": _canonical(value)}
+    return _parse_hardware_text(value)
+
+
 def _fingerprint_conditions(conditions: dict) -> dict:
     """Rewrite a legacy device condition into its structured fingerprint."""
     flat = _flatten(conditions)
@@ -233,8 +309,26 @@ def _fingerprint_conditions(conditions: dict) -> dict:
     for key, value in flat.items():
         if key in ("environment.hardware.device", "environment.hardware.fingerprint"):
             legacy = value
+        elif key in ("environment.hardware.vendor", "environment.hardware.model"):
+            explicit[key] = value
         else:
             explicit[key] = value
+    if legacy is None:
+        structured = {}
+        for field in ("vendor", "model", "device"):
+            key = f"environment.hardware.{field}"
+            if _known(flat.get(key)):
+                structured[field] = flat[key]
+        if structured:
+            legacy = structured
+        else:
+            structured = {}
+            for field in _FINGERPRINT_FIELDS:
+                key = f"environment.hardware.fingerprint.{field}"
+                if _known(flat.get(key)):
+                    structured[field] = flat[key]
+            if structured:
+                legacy = structured
     if legacy is None:
         return explicit
     derived = _flatten({"environment": {"hardware": {"fingerprint": _hardware_fingerprint(legacy)}}})
@@ -249,6 +343,12 @@ def _context_with_fingerprint(context: dict) -> dict:
         derived = _flatten({"environment": {"hardware": {"fingerprint": _hardware_fingerprint(device)}}})
         for key, value in derived.items():
             current.setdefault(key, value)
+    else:
+        hardware = context.get("environment", {}).get("hardware", {}) if isinstance(context, dict) else {}
+        if isinstance(hardware, dict) and hardware:
+            derived = _flatten({"environment": {"hardware": {"fingerprint": _hardware_fingerprint(hardware)}}})
+            for key, value in derived.items():
+                current.setdefault(key, value)
     return current
 
 
