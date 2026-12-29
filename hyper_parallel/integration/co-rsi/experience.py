@@ -149,8 +149,112 @@ class ExperienceManager:
                 item["stage"], item.get("session_id"), item.get("evaluation_id"), item.get("attempt_id")
             ) != identity]
             write_readable_json(path, [*rows, row])
+            self.record_memory_context(stage, session, row)
         except Exception as error:
             self.progress.write(stage, "evidence_unavailable", error=str(error))
+
+    def record_memory_context(self, stage: str, session: str | None, fields: dict,
+                              context_path: Path | None = None) -> None:
+        """Add stage usage and result impact to the stage's memory context file."""
+        path = context_path or self._memory_context_path(stage, session, fields)
+        input_path = path.with_name("memory-context-input.json")
+        try:
+            source = json.loads(input_path.read_text(encoding="utf-8")) if input_path.is_file() else {}
+        except (OSError, ValueError):
+            source = {}
+        if not isinstance(source, dict):
+            source = {}
+        try:
+            current = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        except (OSError, ValueError):
+            current = {}
+        if not isinstance(current, dict):
+            current = {}
+        if not source and current:
+            source = current
+        long_term = source.get("long_term", [])
+        if not isinstance(long_term, list):
+            long_term = []
+        usage, usage_status = self._validated_memory_usage(current.get("long_term_usage"), long_term)
+        result = {
+            key: fields[key] for key in (
+                "status", "attempt_id", "parent_id", "candidate_id", "evaluation_id", "result_summary",
+                "error",
+                "duration_s",
+            ) if key in fields
+        }
+        document = dict(source)
+        document.update(
+            stage=stage, session_id=session, stage_result=result,
+            long_term_usage=usage, long_term_usage_status=usage_status,
+            long_term_summary=self._usage_text(
+                current.get("long_term_summary"),
+                "没有可用的跨实验经验。" if not long_term else "Agent 未提供长期经验采用说明。",
+            ),
+            long_term_result_impact=self._usage_text(
+                current.get("long_term_result_impact"),
+                self._default_result_impact(result, bool(long_term)),
+            ),
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_readable_json(path, document)
+
+    def _memory_context_path(self, stage: str, session: str | None, fields: dict) -> Path:
+        """Return the existing Agent context or create a context path for evaluations."""
+        if session:
+            return self.output / "chat" / stage / session / "memory-context.json"
+        identity = fields.get("evaluation_id") or fields.get("attempt_id") or "stage"
+        safe_identity = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(identity))
+        return self.output / "memory-context" / stage / safe_identity / "memory-context.json"
+
+    @staticmethod
+    def _validated_memory_usage(value: object, long_term: list[dict]) -> tuple[list[dict], str]:
+        """Keep only usage claims that refer to lessons actually injected in this stage."""
+        injected = {
+            (item.get("id"), item.get("version")): item for item in long_term
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+            and isinstance(item.get("version"), int) and not isinstance(item.get("version"), bool)
+        }
+        submitted = value if isinstance(value, list) else []
+        claims = {}
+        invalid = False
+        for item in submitted:
+            if not isinstance(item, dict):
+                invalid = True
+                continue
+            key = (item.get("lesson_id"), item.get("lesson_version"))
+            if (key not in injected or set(item) != {"lesson_id", "lesson_version", "used", "usage", "impact"}
+                    or not isinstance(item["used"], bool)
+                    or not all(isinstance(item[field], str) and item[field].strip() for field in ("usage", "impact"))):
+                invalid = True
+                continue
+            if key in claims:
+                invalid = True
+                continue
+            claims[key] = dict(item)
+        usage = []
+        for key in sorted(injected):
+            usage.append(claims.get(key, dict(
+                lesson_id=key[0], lesson_version=key[1], used=False,
+                usage="Agent 未声明采用该条经验。",
+                impact="无法确认该经验对本阶段结果的影响。",
+            )))
+        if not injected:
+            return [], "empty"
+        return usage, "invalid" if invalid else ("reported" if claims else "not_reported")
+
+    @staticmethod
+    def _usage_text(value: object, fallback: str) -> str:
+        """Use a non-empty Agent explanation and otherwise provide an auditable fallback."""
+        return value.strip() if isinstance(value, str) and value.strip() else fallback
+
+    @staticmethod
+    def _default_result_impact(result: dict, has_long_term: bool) -> str:
+        """Describe the program-observable outcome when an Agent gave no explanation."""
+        if not has_long_term:
+            return "本阶段未注入长期经验，因此长期经验没有影响本阶段结果。"
+        status = result.get("status", "unknown")
+        return f"本阶段状态为 {status}；Agent 未说明长期经验对该结果的具体影响。"
 
     def summarize_batch(self, kind: str, event: dict, user_prompt: str = "") -> None:
         """Extract one validated batch summary; failures cannot change the business outcome."""
@@ -230,6 +334,15 @@ class ExperienceManager:
                     "short_term": select_stage_experience(document["memories"], stage), "long_term": received,
                 }},
             )
+            try:
+                self.record_memory_context(
+                    "experience", state["session_id"],
+                    dict(status="completed" if exit_code == 0 else "failed", attempt_id=attempt,
+                         result_summary="Batch experience extraction", error=reason if exit_code else None),
+                    context_path=archive / "memory-context.json",
+                )
+            except Exception as error:
+                self.progress.write("memory_" + kind, "memory_context_unavailable", error=str(error))
             require(exit_code == 0, f"Batch extraction failed: {reason}")
             knowledge = json_object((archive / "outputs/memory.json").read_bytes())
             require(set(knowledge) == set(EXPERIENCE_FIELDS), "Unexpected batch knowledge fields")

@@ -281,7 +281,11 @@ def run_agent(
     started = time.monotonic()
     archive = archive.absolute()
     archive.mkdir(parents=True, mode=0o700, exist_ok=True)
-    write_readable_json(archive / "memory-context.json", (variables or {}).get("experience", {}))
+    memory_context = (variables or {}).get("experience", {})
+    write_readable_json(archive / "memory-context.json", memory_context)
+    # Keep the program-provided retrieval immutable so a stage can add its usage
+    # explanation without being able to change which lessons were injected.
+    write_readable_json(archive / "memory-context-input.json", memory_context)
     failures = []
     exit_code = 1
     for attempt in range(1, AGENT_MAX_ATTEMPTS + 1):

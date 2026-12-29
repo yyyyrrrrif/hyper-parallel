@@ -249,6 +249,58 @@ class StageMemoryTest(unittest.TestCase):
         context = agent.call_args.kwargs["variables"]["experience"]
         self.assertEqual(context["long_term"], [lesson])
 
+    def test_stage_context_records_long_term_usage_and_result_impact(self):
+        """Stage context keeps only usage claims for lessons injected in that stage."""
+        chat = self.output / "chat/diagnose/usage-session"
+        chat.mkdir(parents=True)
+        lesson = {"id": "lesson-a", "version": 2, "problem": "slow communication"}
+        context = {
+            "short_term": [], "long_term": [lesson], "long_term_status": "available",
+            "long_term_usage": [{
+                "lesson_id": "lesson-a", "lesson_version": 2, "used": True,
+                "usage": "优先检查通信重叠路径。", "impact": "诊断将通信开销列为第一优先级。",
+            }],
+            "long_term_summary": "采用了通信重叠经验。",
+            "long_term_result_impact": "缩小了诊断范围。",
+        }
+        (chat / "memory-context.json").write_text(json.dumps(context), encoding="utf-8")
+        self.manager.record_stage_evidence("diagnose", "usage-session", {
+            "attempt_id": "attempt-0", "status": "completed", "result_summary": "diagnosis ready",
+        })
+        saved = json.loads((chat / "memory-context.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["long_term_usage"][0]["lesson_id"], "lesson-a")
+        self.assertEqual(saved["long_term_usage_status"], "reported")
+        self.assertEqual(saved["long_term_result_impact"], "缩小了诊断范围。")
+        self.assertEqual(saved["stage_result"]["status"], "completed")
+
+    def test_stage_context_rejects_usage_claim_for_uninjected_lesson(self):
+        """Agent claims outside the injected retrieval are excluded from the context."""
+        chat = self.output / "chat/optimize/invalid-usage"
+        chat.mkdir(parents=True)
+        (chat / "memory-context.json").write_text(json.dumps({
+            "short_term": [], "long_term": [{"id": "lesson-a", "version": 1}],
+            "long_term_usage": [{
+                "lesson_id": "other", "lesson_version": 4, "used": True,
+                "usage": "invented", "impact": "invented",
+            }],
+        }), encoding="utf-8")
+        self.manager.record_stage_evidence("optimize", "invalid-usage", {"status": "failed"})
+        saved = json.loads((chat / "memory-context.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["long_term_usage_status"], "invalid")
+        self.assertEqual(saved["long_term_usage"][0]["lesson_id"], "lesson-a")
+        self.assertFalse(saved["long_term_usage"][0]["used"])
+
+    def test_evaluation_context_is_created_without_long_term_memories(self):
+        """Non-agent stages still leave an auditable memory context file."""
+        self.manager.record_stage_evidence("val", None, {
+            "evaluation_id": "attempt-0:candidate-val", "status": "failed",
+        })
+        path = self.output / "memory-context/val/attempt-0_candidate-val/memory-context.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["long_term_usage"], [])
+        self.assertEqual(saved["long_term_usage_status"], "empty")
+        self.assertIn("没有影响", saved["long_term_result_impact"])
+
     def test_goal_protocol_and_candidate_schema(self):
         """All roles render with the native Goal protocol and batch candidates are checked."""
         for path in (ROOT / "prompts").glob("*.md"):
