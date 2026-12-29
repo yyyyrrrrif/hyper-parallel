@@ -9,6 +9,41 @@
 每个候选必须且只能对应一个操作，按候选数组下标填写 `candidate_index`。
 没有候选时操作数组为空。
 
+每个 operation 必须使用字段名 `type`，值为 `ADD`、`ATTACH_EVIDENCE`、`REFINE`、
+`KEEP_SEPARATE` 或 `NOOP`。不得使用 `op`、`operation` 等其他字段名，也不得增加额外字段。
+各类型的字段集合如下：
+
+- `ADD`：`type`、`candidate_index`、`category`、`subcategory`、`reason`
+- `ATTACH_EVIDENCE`：`type`、`candidate_index`、`target_id`、`reason`
+- `REFINE`：`type`、`candidate_index`、`target_id`、`category`、`subcategory`、`content`、`reason`
+- `KEEP_SEPARATE`：`type`、`candidate_index`、`related_id`、`category`、`subcategory`、`reason`
+- `NOOP`：`type`、`candidate_index`、`reason`
+
+合法输出示例：
+
+```json
+{
+  "operations": [
+    {
+      "type": "KEEP_SEPARATE",
+      "candidate_index": 0,
+      "related_id": "699b46d6cf4867d03d5b32db",
+      "category": "performance_optimization",
+      "subcategory": "kernel_optimization",
+      "reason": "条件与观察不同，不应合并。"
+    },
+    {
+      "type": "ADD",
+      "candidate_index": 1,
+      "category": "precision_validation",
+      "subcategory": "loss_gradient",
+      "reason": "现有库没有该精度条目。"
+    }
+  ],
+  "feedback": []
+}
+```
+
 可用操作：
 
 - `ADD`：知识库没有实质相同的条目。填写 `category`、`subcategory` 和简短 `reason`。
@@ -46,6 +81,6 @@ ID、版本和 source ID 必须与 `injected_lessons` 中的一项完全一致�
     "path": "curation.json",
     "scope": "session",
     "description": "含 operations 和 feedback；每个候选一条允许操作，反馈只引用已注入版本。",
-    "checks": []
+  "checks": ["curation_output"]
   }
 ]

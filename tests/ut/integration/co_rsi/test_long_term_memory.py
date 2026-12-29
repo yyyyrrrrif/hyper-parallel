@@ -541,6 +541,111 @@ class LongTermMemoryTest(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertEqual(self.store._load_knowledge()["revision"], state["base_revision"])
 
+    def test_curation_operation_aliases_normalize_to_canonical_type(self):
+        fields = {
+            "candidate_index": 0,
+            "category": "general",
+            "subcategory": "unclassified",
+            "reason": "Test candidate.",
+        }
+        for alias in ("type", "op", "operation"):
+            with self.subTest(alias=alias):
+                normalized = MEMORY.LongTermMemory.normalize_curation_operation(
+                    {alias: "add", **fields}, 0,
+                )
+                self.assertEqual(normalized["type"], "ADD")
+                if alias != "type":
+                    self.assertNotIn(alias, normalized)
+
+    def test_curation_operation_rejects_conflicting_or_missing_type(self):
+        fields = {
+            "candidate_index": 0,
+            "category": "general",
+            "subcategory": "unclassified",
+            "reason": "Test candidate.",
+        }
+        with self.assertRaisesRegex(ValueError, "conflicting type fields"):
+            MEMORY.LongTermMemory.normalize_curation_operation({"type": "ADD", "op": "NOOP", **fields}, 0)
+        with self.assertRaisesRegex(ValueError, "missing type"):
+            MEMORY.LongTermMemory.normalize_curation_operation(fields, 0)
+        with self.assertRaisesRegex(ValueError, "invalid type"):
+            MEMORY.LongTermMemory.normalize_curation_operation({"op": "MERGE", **fields}, 0)
+
+    def test_curation_operation_requires_the_exact_field_set(self):
+        operation = {
+            "op": "ADD",
+            "candidate_index": 0,
+            "category": "general",
+            "subcategory": "unclassified",
+            "reason": "Test candidate.",
+            "notes": "not allowed",
+        }
+        with self.assertRaisesRegex(ValueError, "fields mismatch"):
+            MEMORY.LongTermMemory.normalize_curation_operation(operation, 0)
+        invalid_index = {"op": "NOOP", "candidate_index": True, "reason": "No change."}
+        with self.assertRaisesRegex(ValueError, "invalid candidate_index"):
+            MEMORY.LongTermMemory.normalize_curation_operation(invalid_index, 0)
+
+    def test_curation_output_validates_envelope_and_feedback_shape(self):
+        valid = {
+            "operations": [{"op": "NOOP", "candidate_index": 0, "reason": "No reliable new evidence."}],
+            "feedback": [],
+        }
+        normalized = MEMORY.LongTermMemory.validate_curation_output(valid)
+        self.assertEqual(normalized["operations"][0]["type"], "NOOP")
+        for invalid in (
+            {"operations": [], "feedback": [], "notes": []},
+            {"operations": [], "feedback": "none"},
+            {"operations": [], "feedback": [{
+                "lesson_id": "lesson-a", "lesson_version": 1, "source_record_id": "source-a",
+                "outcome": "unknown", "reason": "Evidence.",
+            }]},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                MEMORY.LongTermMemory.validate_curation_output(invalid)
+
+    def test_apply_curation_accepts_alias_operations(self):
+        candidate = _lesson("experiment-a")
+        document = _document("experiment-a")
+        path = self.root / "sources/experiment-a.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        archived = self.store.archive_experiment(path)
+        state = self.store.curation_context([candidate])
+        operation = [{
+            "op": "ADD",
+            "candidate_index": 0,
+            "category": "general",
+            "subcategory": "unclassified",
+            "reason": "Test candidate is new.",
+        }]
+        lesson_ids = self.store.apply_curation(
+            [candidate], operation, document, experiment_id="experiment-a",
+            snapshot_sha256=archived["sha256"], expected_revision=state["base_revision"],
+        )
+        self.assertEqual(len(lesson_ids), 1)
+        self.assertEqual(len(self.store._load_knowledge()["lessons"]), 1)
+
+    def test_duplicate_curation_index_does_not_publish_knowledge(self):
+        candidate = _lesson("experiment-a")
+        document = _document("experiment-a")
+        path = self.root / "sources/experiment-a.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        archived = self.store.archive_experiment(path)
+        state = self.store.curation_context([candidate])
+        duplicate = [
+            {"op": "ADD", "candidate_index": 0, "category": "general",
+             "subcategory": "unclassified", "reason": "First decision."},
+            {"type": "NOOP", "candidate_index": 0, "reason": "Duplicate decision."},
+        ]
+        with self.assertRaisesRegex(ValueError, "candidate index"):
+            self.store.apply_curation(
+                [candidate], duplicate, document, experiment_id="experiment-a",
+                snapshot_sha256=archived["sha256"], expected_revision=state["base_revision"],
+            )
+        self.assertEqual(self.store._load_knowledge()["lessons"], [])
+
     def test_usage_feedback_requires_an_injected_version_and_is_idempotent(self):
         lesson_id = self.publish("experiment-a", _lesson("experiment-a"))[0]
         chat = self.root / "chat/optimize/session-b"

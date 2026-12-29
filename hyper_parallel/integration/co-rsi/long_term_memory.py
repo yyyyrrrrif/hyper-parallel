@@ -64,6 +64,14 @@ CATEGORIES = {
     "general": {"unclassified"},
 }
 LESSON_CURATION_TYPES = {"ADD", "ATTACH_EVIDENCE", "REFINE", "KEEP_SEPARATE", "NOOP"}
+CURATION_TYPE_ALIASES = ("type", "op", "operation")
+CURATION_OPERATION_FIELDS = {
+    "ADD": {"type", "candidate_index", "category", "subcategory", "reason"},
+    "KEEP_SEPARATE": {"type", "candidate_index", "category", "subcategory", "related_id", "reason"},
+    "ATTACH_EVIDENCE": {"type", "candidate_index", "target_id", "reason"},
+    "REFINE": {"type", "candidate_index", "target_id", "category", "subcategory", "content", "reason"},
+    "NOOP": {"type", "candidate_index", "reason"},
+}
 # Model identity and hardware/software compatibility stay hard. Model aliases and scale
 # are advisory so a family-level lesson can transfer to a larger sibling model.
 TRANSFERABLE_CONDITION_PREFIXES = (
@@ -867,43 +875,122 @@ class LongTermMemory:
             previous_version = snapshot["current_version"]
 
     @staticmethod
+    def normalize_curation_operation(operation: object, index: int) -> dict:
+        """Normalize one Curator operation to the canonical ``type`` field."""
+        if not isinstance(operation, dict):
+            raise ValueError(f"Curator operation[{index}] must be an object")
+        alias_keys = [key for key in CURATION_TYPE_ALIASES if key in operation]
+        if not alias_keys:
+            raise ValueError(
+                f"Curator operation[{index}] is missing type; "
+                f"expected one of {list(CURATION_TYPE_ALIASES)}",
+            )
+        values = []
+        for key in alias_keys:
+            value = operation[key]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Curator operation[{index}] field {key!r} must be non-empty text")
+            values.append(value.strip().upper())
+        if len(set(values)) != 1:
+            raise ValueError(
+                f"Curator operation[{index}] has conflicting type fields: "
+                f"{dict(zip(alias_keys, values))}",
+            )
+        op_type = values[0]
+        if op_type not in LESSON_CURATION_TYPES:
+            raise ValueError(
+                f"Curator operation[{index}] has invalid type {op_type!r}; "
+                f"expected one of {sorted(LESSON_CURATION_TYPES)}",
+            )
+        normalized = {key: value for key, value in operation.items() if key not in CURATION_TYPE_ALIASES}
+        normalized["type"] = op_type
+        expected = CURATION_OPERATION_FIELDS[op_type]
+        if set(normalized) != expected:
+            missing = sorted(expected - set(normalized))
+            unknown = sorted(set(normalized) - expected)
+            raise ValueError(
+                f"Curator operation[{index}] ({op_type}) fields mismatch; "
+                f"missing={missing}, unknown={unknown}",
+            )
+        candidate_index = normalized["candidate_index"]
+        if not isinstance(candidate_index, int) or isinstance(candidate_index, bool) or candidate_index < 0:
+            raise ValueError(f"Curator operation[{index}] has invalid candidate_index")
+        if not isinstance(normalized["reason"], str) or not normalized["reason"].strip():
+            raise ValueError(f"Curator operation[{index}] needs a reason")
+        if op_type in ("ADD", "KEEP_SEPARATE", "REFINE"):
+            LongTermMemory._validate_category(normalized["category"], normalized["subcategory"])
+        if op_type in ("ATTACH_EVIDENCE", "REFINE"):
+            if not isinstance(normalized["target_id"], str) or not normalized["target_id"].strip():
+                raise ValueError(f"Curator operation[{index}] target ID is invalid")
+        if op_type == "KEEP_SEPARATE":
+            if not isinstance(normalized["related_id"], str) or not normalized["related_id"].strip():
+                raise ValueError(f"Curator operation[{index}] requires a related lesson ID")
+        if op_type == "REFINE":
+            content = normalized["content"]
+            if not isinstance(content, dict) or set(content) != set(LESSON_FIELDS):
+                raise ValueError(f"Curator operation[{index}] has invalid REFINE content")
+        return normalized
+
+    @staticmethod
+    def normalize_curation_operations(operations: object) -> list[dict]:
+        """Normalize and structurally validate a Curator operations array."""
+        if not isinstance(operations, list):
+            raise ValueError("Curator operations must be an array")
+        return [
+            LongTermMemory.normalize_curation_operation(operation, index)
+            for index, operation in enumerate(operations)
+        ]
+
+    @staticmethod
+    def validate_curation_output(output: object) -> dict:
+        """Validate the Curator document and return normalized operations and feedback."""
+        if not isinstance(output, dict) or set(output) != {"operations", "feedback"}:
+            raise ValueError("Curator output must contain exactly operations and feedback")
+        operations = LongTermMemory.normalize_curation_operations(output["operations"])
+        indices = [operation["candidate_index"] for operation in operations]
+        if len(set(indices)) != len(indices):
+            raise ValueError("Curator operation candidate indexes must be unique")
+        feedback = output["feedback"]
+        if not isinstance(feedback, list):
+            raise ValueError("Curator feedback must be an array")
+        seen = set()
+        for index, item in enumerate(feedback):
+            expected = {"lesson_id", "lesson_version", "source_record_id", "outcome", "reason"}
+            if not isinstance(item, dict) or set(item) != expected:
+                raise ValueError(f"Invalid Curator feedback[{index}] fields")
+            if (not isinstance(item["lesson_id"], str) or not item["lesson_id"].strip()
+                    or not isinstance(item["source_record_id"], str) or not item["source_record_id"].strip()):
+                raise ValueError(f"Invalid Curator feedback[{index}] identity")
+            if (not isinstance(item["lesson_version"], int) or isinstance(item["lesson_version"], bool)
+                    or item["lesson_version"] < 1):
+                raise ValueError(f"Invalid Curator feedback[{index}] lesson version")
+            if item["outcome"] not in ("helpful", "harmful", "neutral"):
+                raise ValueError(f"Invalid Curator feedback[{index}] outcome")
+            if not isinstance(item["reason"], str) or not item["reason"].strip():
+                raise ValueError(f"Curator feedback[{index}] needs a reason")
+            key = (item["lesson_id"], item["lesson_version"], item["source_record_id"])
+            if key in seen:
+                raise ValueError(f"Duplicate Curator feedback[{index}]")
+            seen.add(key)
+        return {"operations": operations, "feedback": feedback}
+
+    @staticmethod
     def validate_curation_operations(candidates: object, operations: object) -> list[dict]:
         """Validate Curator operations before applying any knowledge changes."""
         if not isinstance(candidates, list) or not isinstance(operations, list):
             raise ValueError("Curator candidates and operations must be arrays")
         validated_candidates = [LongTermMemory.validate_lesson(item) for item in candidates]
+        normalized_operations = LongTermMemory.normalize_curation_operations(operations)
         seen = set()
         validated = []
-        for operation in operations:
-            if not isinstance(operation, dict) or operation.get("type") not in LESSON_CURATION_TYPES:
-                raise ValueError("Invalid Curator operation type")
+        for position, operation in enumerate(normalized_operations):
             op_type = operation["type"]
-            expected = {"type", "candidate_index", "reason"}
-            if op_type in ("ADD", "KEEP_SEPARATE"):
-                expected |= {"category", "subcategory"}
-            if op_type == "KEEP_SEPARATE":
-                expected.add("related_id")
-            if op_type == "ATTACH_EVIDENCE":
-                expected.add("target_id")
-            if op_type == "REFINE":
-                expected |= {"target_id", "category", "subcategory", "content"}
-            if set(operation) != expected:
-                raise ValueError(f"Invalid {op_type} operation fields")
             index = operation["candidate_index"]
-            if not isinstance(index, int) or isinstance(index, bool) or index < 0 \
-                    or index >= len(validated_candidates) or index in seen:
-                raise ValueError("Invalid or duplicate Curator candidate index")
+            if index >= len(validated_candidates) or index in seen:
+                raise ValueError(
+                    f"Curator operation[{position}] has invalid or duplicate candidate index {index}",
+                )
             seen.add(index)
-            if not isinstance(operation["reason"], str) or not operation["reason"].strip():
-                raise ValueError("Curator operation needs a reason")
-            if op_type in ("ADD", "KEEP_SEPARATE", "REFINE"):
-                LongTermMemory._validate_category(operation["category"], operation["subcategory"])
-            if op_type in ("ATTACH_EVIDENCE", "REFINE"):
-                if not isinstance(operation["target_id"], str) or not operation["target_id"].strip():
-                    raise ValueError("Curator operation target ID is invalid")
-            if op_type == "KEEP_SEPARATE" and (
-                    not isinstance(operation["related_id"], str) or not operation["related_id"].strip()):
-                raise ValueError("KEEP_SEPARATE requires a related lesson ID")
             if op_type == "REFINE":
                 content = operation["content"]
                 candidate = dict(content, source_record_ids=validated_candidates[index]["source_record_ids"])

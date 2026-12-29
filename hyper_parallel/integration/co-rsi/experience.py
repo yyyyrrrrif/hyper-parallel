@@ -435,12 +435,13 @@ class ExperienceManager:
             )
             if exit_code:
                 raise ValueError(f"Long-term curation failed: {reason}")
-            curation_result = json.loads(
-                (curation_archive / "outputs" / "curation.json").read_text(encoding="utf-8"),
-            )
-            if (not isinstance(curation_result, dict)
-                    or set(curation_result) != {"operations", "feedback"}):
-                raise ValueError("Long-term curator output has invalid fields")
+            try:
+                curation_result = json.loads(
+                    (curation_archive / "outputs" / "curation.json").read_text(encoding="utf-8"),
+                )
+                curation_result = LongTermMemory.validate_curation_output(curation_result)
+            except ValueError as error:
+                raise ValueError(f"Invalid Curator output in {curation_archive}: {error}") from error
             lesson_ids = store.apply_curation(
                 candidates, curation_result["operations"], document, experiment_id=archived["experiment_id"],
                 snapshot_sha256=archived["sha256"], expected_revision=curation["base_revision"],

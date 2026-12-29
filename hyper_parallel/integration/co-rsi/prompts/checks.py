@@ -246,9 +246,15 @@ def long_term_lessons(content: bytes, workspace: Path) -> None:
         LongTermMemory.validate_lesson(candidate)
 
 
+def curation_output(content: bytes, workspace: Path) -> None:
+    """Validate the Curator JSON envelope and operation field contract."""
+    result = checked_type(load_json_strict(content), dict, "long-term curation output")
+    LongTermMemory.validate_curation_output(result)
+
+
 CHECKS = {check.__name__: check for check in (
     python_compile, layout_pass, parallel_config, hardware_info,
-    single_device, distributed_replay, experience_history, long_term_lessons, batch_knowledge,
+    single_device, distributed_replay, experience_history, long_term_lessons, batch_knowledge, curation_output,
 )}
 
 
