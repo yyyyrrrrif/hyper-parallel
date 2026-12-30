@@ -943,8 +943,14 @@ class LongTermMemory:
         ]
 
     @staticmethod
-    def validate_curation_output(output: object) -> dict:
-        """Validate the Curator document and return normalized operations and feedback."""
+    def validate_curation_output(output: object, *, injected_lessons: Optional[list[dict]] = None) -> dict:
+        """Validate the Curator document and return normalized operations and feedback.
+
+        When ``injected_lessons`` is provided, also reject feedback that refers to a
+        lesson version or source session that was not actually injected. This keeps a
+        malformed Curator result in the retry loop instead of failing only when the
+        knowledge store is updated.
+        """
         if not isinstance(output, dict) or set(output) != {"operations", "feedback"}:
             raise ValueError("Curator output must contain exactly operations and feedback")
         operations = LongTermMemory.normalize_curation_operations(output["operations"])
@@ -973,6 +979,8 @@ class LongTermMemory:
             if key in seen:
                 raise ValueError(f"Duplicate Curator feedback[{index}]")
             seen.add(key)
+        if injected_lessons is not None:
+            LongTermMemory.validate_usage_feedback(feedback, injected_lessons)
         return {"operations": operations, "feedback": feedback}
 
     @staticmethod
@@ -1154,22 +1162,38 @@ class LongTermMemory:
             for item in injected_lessons
         }
         seen = set()
-        for item in feedback:
+        for index, item in enumerate(feedback):
             expected = {"lesson_id", "lesson_version", "source_record_id", "outcome", "reason"}
             if not isinstance(item, dict) or set(item) != expected:
-                raise ValueError("Invalid Curator feedback fields")
+                raise ValueError(f"Invalid Curator feedback[{index}] fields")
             if (not isinstance(item["lesson_id"], str) or not isinstance(item["source_record_id"], str)
                     or not isinstance(item["lesson_version"], int) or isinstance(item["lesson_version"], bool)
                     or item["lesson_version"] < 1):
-                raise ValueError("Invalid Curator feedback identity")
+                raise ValueError(f"Invalid Curator feedback[{index}] identity")
             key = (item["lesson_id"], item["lesson_version"], item["source_record_id"])
-            if key not in allowed or key in seen:
-                raise ValueError("Feedback does not match a unique injected lesson/version/source")
+            if key in seen:
+                raise ValueError(f"Duplicate Curator feedback[{index}]")
+            if key not in allowed:
+                sources = sorted(
+                    source["source_record_id"] for source in injected_lessons
+                    if (source["lesson_id"], source["lesson_version"])
+                    == (item["lesson_id"], item["lesson_version"])
+                )
+                if sources:
+                    raise ValueError(
+                        f"Curator feedback[{index}] source_record_id {item['source_record_id']!r} "
+                        f"was not injected for lesson {item['lesson_id']!r} version "
+                        f"{item['lesson_version']}; allowed sources: {sources}",
+                    )
+                raise ValueError(
+                    f"Curator feedback[{index}] references lesson {item['lesson_id']!r} version "
+                    f"{item['lesson_version']}, which was not an injected lesson in this experiment",
+                )
             seen.add(key)
             if item["outcome"] not in ("helpful", "harmful", "neutral"):
-                raise ValueError("Invalid Curator feedback outcome")
+                raise ValueError(f"Invalid Curator feedback[{index}] outcome")
             if not isinstance(item["reason"], str) or not item["reason"].strip():
-                raise ValueError("Curator feedback needs an evidence-based reason")
+                raise ValueError(f"Curator feedback[{index}] needs an evidence-based reason")
         return feedback
 
     def _load_knowledge(self) -> dict:

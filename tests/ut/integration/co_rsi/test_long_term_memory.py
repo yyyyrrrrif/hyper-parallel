@@ -620,6 +620,28 @@ class LongTermMemoryTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 MEMORY.LongTermMemory.validate_curation_output(invalid)
 
+    def test_curation_output_rejects_feedback_from_an_uninjected_source(self):
+        injected = [
+            {"lesson_id": "lesson-a", "lesson_version": 1, "source_record_id": "source-a", "stage": "prepare"},
+            {"lesson_id": "lesson-b", "lesson_version": 1, "source_record_id": "source-b", "stage": "prepare"},
+        ]
+        output = {
+            "operations": [{"type": "NOOP", "candidate_index": 0, "reason": "No reliable new evidence."}],
+            "feedback": [{
+                "lesson_id": "lesson-a", "lesson_version": 1, "source_record_id": "source-a",
+                "outcome": "neutral", "reason": "The injected lesson did not affect the result.",
+            }],
+        }
+        MEMORY.LongTermMemory.validate_curation_output(output, injected_lessons=injected)
+
+        wrong_source = {**output, "feedback": [{**output["feedback"][0], "source_record_id": "source-b"}]}
+        with self.assertRaisesRegex(ValueError, "was not injected for lesson 'lesson-a'"):
+            MEMORY.LongTermMemory.validate_curation_output(wrong_source, injected_lessons=injected)
+
+        wrong_lesson = {**output, "feedback": [{**output["feedback"][0], "lesson_id": "lesson-c"}]}
+        with self.assertRaisesRegex(ValueError, "not an injected lesson in this experiment"):
+            MEMORY.LongTermMemory.validate_curation_output(wrong_lesson, injected_lessons=injected)
+
     def test_apply_curation_accepts_alias_operations(self):
         candidate = _lesson("experiment-a")
         document = _document("experiment-a")

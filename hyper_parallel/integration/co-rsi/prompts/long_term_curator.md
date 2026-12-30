@@ -67,7 +67,9 @@
 如果 `injected_lessons` 非空，可输出独立的 `feedback` 数组，记录短期记忆和证据明确说明的
 使用结果。
 每项只能包含 `lesson_id`、`lesson_version`、`source_record_id`、`outcome`、`reason`。
-ID、版本和 source ID 必须与 `injected_lessons` 中的一项完全一致。
+`lesson_id`、`lesson_version`、`source_record_id` 三项必须逐字复制自 `injected_lessons`
+中的同一行；不得根据 reason、stage 名称或其它行推断或改写 source ID。
+程序会核验 feedback 与本次实际注入记录的三元组，不一致时整份输出会被拒绝并重试。
 只记录明确有证据支持的 helpful、harmful 或 neutral 反馈；不能因被注入就推断 helpful。
 没有明确反馈时返回空数组。反馈是使用观察，不代表独立复现或提高证据成熟度。
 

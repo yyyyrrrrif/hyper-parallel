@@ -432,6 +432,7 @@ class ExperienceManager:
             exit_code, reason = run_agent(
                 self.output, curation_input, archive=curation_archive, role="long_term_curator",
                 user_prompt=user_prompt, timeout=300, variables={"experience": []},
+                check_context={"injected_lessons": injected_lessons},
             )
             if exit_code:
                 raise ValueError(f"Long-term curation failed: {reason}")
@@ -439,7 +440,9 @@ class ExperienceManager:
                 curation_result = json.loads(
                     (curation_archive / "outputs" / "curation.json").read_text(encoding="utf-8"),
                 )
-                curation_result = LongTermMemory.validate_curation_output(curation_result)
+                curation_result = LongTermMemory.validate_curation_output(
+                    curation_result, injected_lessons=injected_lessons,
+                )
             except ValueError as error:
                 raise ValueError(f"Invalid Curator output in {curation_archive}: {error}") from error
             lesson_ids = store.apply_curation(

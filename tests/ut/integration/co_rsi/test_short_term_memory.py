@@ -322,6 +322,45 @@ class StageMemoryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.checks.batch_knowledge(b'{"reference":"missing fields"}', self.output)
 
+    def test_curator_feedback_source_mismatch_retries_before_archive(self):
+        """Injected-lesson provenance is checked in run_agent and a bad Curator output is retried."""
+        injected = [
+            {"lesson_id": "lesson-a", "lesson_version": 1, "source_record_id": "source-a", "stage": "prepare"},
+            {"lesson_id": "lesson-b", "lesson_version": 1, "source_record_id": "source-b", "stage": "prepare"},
+        ]
+        wrong = {
+            "operations": [{"type": "NOOP", "candidate_index": 0, "reason": "No new evidence."}],
+            "feedback": [{
+                "lesson_id": "lesson-a", "lesson_version": 1, "source_record_id": "source-b",
+                "outcome": "neutral", "reason": "The lesson did not affect the result.",
+            }],
+        }
+        correct = {**wrong, "feedback": [{**wrong["feedback"][0], "source_record_id": "source-a"}]}
+        archive = self.output / "curation"
+        attempts = []
+
+        def write_curation(workspace, session_archive, objective, prompt, timeout):
+            attempts.append(str(session_archive))
+            outputs = session_archive / "outputs"
+            outputs.mkdir(parents=True, exist_ok=True)
+            result = wrong if len(attempts) == 1 else correct
+            (outputs / "curation.json").write_text(json.dumps(result), encoding="utf-8")
+            return 0
+
+        with patch.object(self.agent, "run_codex_goal", side_effect=write_curation):
+            exit_code, reason = self.agent.run_agent(
+                self.output, json.dumps({"injected_lessons": injected}), archive=archive,
+                role="long_term_curator", timeout=None,
+                variables={"experience": [], "OPTIMIZATION_POLICY": "Current policy"},
+                check_context={"injected_lessons": injected},
+            )
+
+        self.assertEqual(exit_code, 0, reason)
+        self.assertEqual(len(attempts), 2)
+        failures = json.loads((archive / "failures.json").read_text(encoding="utf-8"))
+        self.assertIn("was not injected for lesson 'lesson-a'", failures[0]["errors"][0])
+        self.assertEqual(json.loads((archive / "outputs/curation.json").read_text(encoding="utf-8")), correct)
+
     def _runtime(self):
         """Build a runtime with external operators mocked and real stage evidence."""
         runtime = object.__new__(self.runtime.PerformanceRuntime)

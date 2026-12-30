@@ -58,17 +58,17 @@ def validate_single_device(record: dict) -> dict:
     return record
 
 
-def python_compile(content, workspace):
+def python_compile(content, workspace, context=None):
     """文件为合法 Python 源码，必须通过静态编译，检查不执行源码。"""
     compile(content, "<delivered Python>", "exec")
 
 
-def layout_pass(content, workspace):
+def layout_pass(content, workspace, context=None):
     """文件为 JSON 对象，status 字段必须为字符串 PASS。"""
     require(json_object(content).get("status") == "PASS", "Layout pin did not pass")
 
 
-def parallel_config(content, workspace):
+def parallel_config(content, workspace, context=None):
     """文件为 JSON 对象，world_size 必须为大于等于 1 的整数，记录推荐并行配置。"""
     parallel = json_object(content)
     require(isinstance(parallel.get("allocator_conf", ""), str), "Invalid allocator_conf")
@@ -76,7 +76,7 @@ def parallel_config(content, workspace):
     require(type(size) is int and size >= 1, "Invalid world_size")
 
 
-def hardware_info(content, workspace):
+def hardware_info(content, workspace, context=None):
     """JSON 对象包含非空 device、source、source_quote，unit 为 dense_tflops_per_die，
     peak_tflops_per_device 为有限正数。
     """
@@ -99,12 +99,12 @@ def validate_evaluation(settings: dict) -> None:
     integer(settings.get("world_size"), "world_size", 1)
 
 
-def single_device(content, workspace):
+def single_device(content, workspace, context=None):
     """检查 S2 的前向对齐、首次损失和训练冒烟结果。"""
     validate_single_device(json_object(content))
 
 
-def distributed_replay(content, workspace):
+def distributed_replay(content, workspace, context=None):
     """校验 S3 等价性判定和正式评测将复用的逐步训练记录。"""
     record = json_object(content)
     parallel = json_object(read_regular(workspace, "prepare_model_analysis/parallel.json"))
@@ -164,7 +164,7 @@ def select_stage_experience(memories: list[dict], stage: str) -> list[dict]:
     return list(memories)
 
 
-def experience_history(content: bytes, workspace: Path) -> list[dict]:
+def experience_history(content: bytes, workspace: Path, context=None) -> list[dict]:
     """读取新版记忆文档，兼容旧版 attempt 记录数组。"""
     document = load_json_strict(content)
     if isinstance(document, list):
@@ -231,7 +231,7 @@ def experience_history(content: bytes, workspace: Path) -> list[dict]:
     return records
 
 
-def batch_knowledge(content: bytes, workspace: Path) -> None:
+def batch_knowledge(content: bytes, workspace: Path, context=None) -> None:
     """Validate the knowledge-only candidate emitted by the batch extractor."""
     record = checked_type(load_json_strict(content), dict, "batch knowledge")
     require(set(record) == set(EXPERIENCE_FIELDS), "Unexpected batch knowledge fields")
@@ -239,17 +239,22 @@ def batch_knowledge(content: bytes, workspace: Path) -> None:
         require(isinstance(value, str) and bool(value.strip()), f"Invalid batch knowledge: {key}")
 
 
-def long_term_lessons(content: bytes, workspace: Path) -> None:
+def long_term_lessons(content: bytes, workspace: Path, context=None) -> None:
     """Validate the knowledge schema of extracted long-term candidates."""
     candidates = checked_type(load_json_strict(content), list, "long-term lesson candidates")
     for candidate in candidates:
         LongTermMemory.validate_lesson(candidate)
 
 
-def curation_output(content: bytes, workspace: Path) -> None:
-    """Validate the Curator JSON envelope and operation field contract."""
+def curation_output(content: bytes, workspace: Path, context=None) -> None:
+    """Validate the Curator JSON contract and, when provided, injected feedback provenance."""
     result = checked_type(load_json_strict(content), dict, "long-term curation output")
-    LongTermMemory.validate_curation_output(result)
+    injected_lessons = None
+    if context is not None:
+        require(isinstance(context, dict) and "injected_lessons" in context,
+                "Curator validation requires injected_lessons")
+        injected_lessons = context["injected_lessons"]
+    LongTermMemory.validate_curation_output(result, injected_lessons=injected_lessons)
 
 
 CHECKS = {check.__name__: check for check in (
@@ -258,11 +263,11 @@ CHECKS = {check.__name__: check for check in (
 )}
 
 
-def check_output(content: bytes, *, checks: list | tuple, workspace) -> None:
+def check_output(content: bytes, *, checks: list | tuple, workspace, context=None) -> None:
     """按声明的检查名称校验产物内容。"""
     require(bool(content.strip()), "Empty output file")
     for name in checks:
-        CHECKS[name](content, workspace)
+        CHECKS[name](content, workspace, context)
 
 
 def split_prompt_sections(prompt: str) -> tuple[str, str, str]:
@@ -298,9 +303,9 @@ class RequiredOutput:
         """返回产物相对于当前会话归档目录的路径。"""
         return f"outputs/{self.path}"
 
-    def validate(self, content: bytes, workspace: Path) -> None:
+    def validate(self, content: bytes, workspace: Path, context=None) -> None:
         """按模板声明的顺序执行该文件的全部检查。"""
-        check_output(content, checks=self.checks, workspace=workspace)
+        check_output(content, checks=self.checks, workspace=workspace, context=context)
 
 
 def parse_required_outputs(prompt: str) -> list[RequiredOutput]:

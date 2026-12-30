@@ -230,6 +230,7 @@ def run_codex_goal(workspace: Path, archive: Path, objective: str, prompt: str, 
 
 def _archive_outputs(
     workspace: Path, archive: Path, outputs: list[RequiredOutput], *, archive_outputs: bool = True,
+    check_context: dict | None = None,
 ) -> list[str]:
     """仅校验和归档声明的必需产物，允许额外文件及已满足要求的产物。"""
     errors = []
@@ -244,7 +245,7 @@ def _archive_outputs(
         try:
             if output.scope == "workspace" and archive_outputs:
                 checked_path(archive, output.artifact, create_parents=True).write_bytes(content)
-            output.validate(content, workspace)
+            output.validate(content, workspace, context=check_context)
         except (OSError, SyntaxError, ValueError) as error:
             errors.append(f"{name}: {error}")
     return errors
@@ -275,7 +276,7 @@ def _archive_failed_attempt(archive: Path, attempt: int, outputs: list[RequiredO
 def run_agent(
     workspace: Path, context_prompt: str, *, archive: Path, role: str,
     user_prompt: str = "", timeout: float | None = None, archive_outputs: bool = True,
-    variables: dict | None = None,
+    variables: dict | None = None, check_context: dict | None = None,
 ) -> tuple[int, str]:
     """默认重试失败调用和产物验收，共用时间预算并注入本次调用的全部失败记录。"""
     started = time.monotonic()
@@ -309,7 +310,9 @@ def run_agent(
             errors.append(str(error))
         if exit_code and not errors:
             errors.append(f"Agent 执行失败，退出码 {exit_code}")
-        errors.extend(_archive_outputs(workspace, archive, outputs, archive_outputs=archive_outputs))
+        errors.extend(_archive_outputs(
+            workspace, archive, outputs, archive_outputs=archive_outputs, check_context=check_context,
+        ))
         if not errors:
             return 0, ""
         with (archive / "stderr.log").open("a", encoding="utf-8") as log:
