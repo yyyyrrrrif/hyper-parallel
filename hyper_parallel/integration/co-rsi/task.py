@@ -38,6 +38,7 @@ class OptimizationTask:
     seq: int
     time_budget_minutes: float | None
     target_mfu_percent: float | None
+    resume: bool = False
 
     @classmethod
     def parse(cls, argv: list[str] | None) -> "OptimizationTask":
@@ -52,6 +53,8 @@ class OptimizationTask:
             parser.add_argument(f"--{name}", type=int, required=True)
         parser.add_argument("--time-budget-minutes", type=float)
         parser.add_argument("--target-mfu-percent", type=float)
+        parser.add_argument("--resume", action="store_true",
+                            help="resume an interrupted experiment in the existing output directory")
         args = vars(parser.parse_args(argv))
         constraints_file = args.pop("constraints_file")
         if constraints_file is not None:
@@ -79,6 +82,7 @@ class OptimizationTask:
     def inputs(self) -> dict:
         """将路径转换为字符串，供任务归档和评测配置复用。"""
         inputs = asdict(self)
+        inputs.pop("resume", None)
         return {key: str(value) if isinstance(value, Path) else value for key, value in inputs.items()}
 
     @property

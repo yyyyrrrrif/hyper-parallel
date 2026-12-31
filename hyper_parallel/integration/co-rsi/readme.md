@@ -85,6 +85,7 @@ prepare s3中按照adapter协议生成满足特定输入进行不同功能的验
 - benchmark 下面是execute id，记录了每次adapter执行的信息
 - chat 按 `chat/<stage>/<session_id>/` 保存各阶段会话
 - 每个阶段的 `memory-context.json` 记录实际注入的长期经验，并追加 `long_term_usage`、`long_term_summary`、`long_term_result_impact` 和程序观察到的 `stage_result`；无 Agent 会话的评测阶段写入 `memory-context/<stage>/<evaluation_id>/memory-context.json`
+- 中断后可使用相同参数并增加 `--resume` 指向原输出目录。程序校验 `task.json` 中的模型、源码、约束和训练负载，跳过已完成且产物完整的 prepare 阶段，保留原 `source/`、`chat/`、`memory-batches/` 和 `run/` 状态继续执行；不带 `--resume` 的已有目录仍会被拒绝，避免误覆盖实验。
 - prepare_xxx 每个prepare阶段自己的产物目录
 - source 归档的源码
 - run co rsi自己生成的目录

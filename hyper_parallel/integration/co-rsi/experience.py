@@ -274,7 +274,12 @@ class ExperienceManager:
         experiment_id = document["context"].setdefault("experiment_id", str(uuid4()))
         memory_id = f"{experiment_id}:{kind}:{attempt or 'prepare'}"
         existing = next((row for row in document["memories"] if row.get("memory_id") == memory_id), None)
-        if existing is not None:
+        replace_existing = (
+            existing is not None
+            and existing.get("status") != "completed"
+            and event.get("status") == "completed"
+        )
+        if existing is not None and not replace_existing:
             state_path = self.output / "memory-batches" / f"{kind}-{attempt or 'prepare'}.json"
             if state_path.is_file():
                 state = json.loads(state_path.read_text())
@@ -284,7 +289,7 @@ class ExperienceManager:
         pending_dir = self.output / "memory-batches"
         pending_dir.mkdir(exist_ok=True)
         state_path = pending_dir / f"{kind}-{attempt or 'prepare'}.json"
-        if state_path.exists():
+        if state_path.exists() and not replace_existing:
             state = json.loads(state_path.read_text())
             if state["state"] == "available":
                 raise ValueError("Batch marked available but its memory is missing")
@@ -349,7 +354,8 @@ class ExperienceManager:
             current = dict(record, **knowledge)
             validate_batch_memory(current)
             require(json.loads(self.path.read_text()) == document, "Memory history changed during extraction")
-            updated = dict(document, memories=[*document["memories"], current])
+            memories = [row for row in document["memories"] if row.get("memory_id") != memory_id]
+            updated = dict(document, memories=[*memories, current])
             experience_history(json.dumps(updated).encode(), self.output)
             write_readable_json(self.path, updated)
             state["state"] = "available"

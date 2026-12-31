@@ -54,6 +54,47 @@ class Progress:
         progress.path.touch(exist_ok=False)
         return progress
 
+    @classmethod
+    def resume(cls, output: Path, run_id: str | None = None) -> "Progress":
+        """Open an existing progress log for a resumed experiment."""
+        progress = cls(output, run_id)
+        if not output.is_dir() or not progress.path.is_file():
+            raise FileNotFoundError(f"Cannot resume without {output / 'progress.jsonl'}")
+        return cls(output, run_id or cls.latest_run_id(output))
+
+    @classmethod
+    def latest_run_id(cls, output: Path) -> str | None:
+        """Return the latest persisted run ID, tolerating an interrupted final line."""
+        latest = None
+        try:
+            lines = cls(output).path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(event, dict) and isinstance(event.get("run_id"), str):
+                latest = event["run_id"]
+        return latest
+
+    def stage_completed(self, stage: str) -> bool:
+        """Return whether the latest terminal event for a stage completed successfully."""
+        latest = None
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return False
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(event, dict) and event.get("stage") == stage and event.get("status") != "started":
+                latest = event.get("status")
+        return latest in ("completed", "resumed")
+
     @property
     def path(self) -> Path:
         """返回实验根目录下的进度日志路径。"""

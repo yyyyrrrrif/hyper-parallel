@@ -142,6 +142,20 @@ class StageMemoryTest(unittest.TestCase):
         self.assertEqual([row["session_id"] for row in self._rows()[0]["sources"]], ["first"])
         self.assertEqual(self._rows()[0]["status"], "failed")
 
+    def test_completed_resume_replaces_partial_prepare_memory(self):
+        """A prepare memory created before interruption is refreshed after resume."""
+        with patch.object(self.experience, "run_agent", side_effect=self._extract) as agent:
+            self.manager.record_stage_evidence("prepare_model_analysis", "analysis", {"status": "completed"})
+            self.manager.summarize_batch("prepare", {"status": "failed"})
+            self.manager.record_stage_evidence("prepare_model_integration", "integration", {"status": "completed"})
+            self.manager.summarize_batch("prepare", {"status": "completed"})
+        self.assertEqual(agent.call_count, 2)
+        records = self._rows()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["status"], "completed")
+        self.assertEqual([item["stage"] for item in records[0]["sources"]],
+                         ["prepare_model_analysis", "prepare_model_integration"])
+
     def test_candidate_metadata_is_rejected_without_overwriting_history(self):
         """Agent-supplied identity fields are forbidden and existing memory remains valid."""
         with patch.object(self.experience, "run_agent", side_effect=self._extract):
@@ -300,6 +314,34 @@ class StageMemoryTest(unittest.TestCase):
         self.assertEqual(saved["long_term_usage"], [])
         self.assertEqual(saved["long_term_usage_status"], "empty")
         self.assertIn("没有影响", saved["long_term_result_impact"])
+
+    def test_progress_resume_uses_latest_run_and_completed_stage(self):
+        """Resume opens an existing log and only completed stages are skipped."""
+        path = self.output / "progress.jsonl"
+        path.write_text("\n".join([
+            json.dumps({"stage": "prepare_model_analysis", "status": "completed", "run_id": "run-1"}),
+            json.dumps({"stage": "prepare_model_integration", "status": "started", "run_id": "run-1"}),
+            json.dumps({"stage": "prepare_model_integration", "status": "failed", "run_id": "run-1"}),
+            json.dumps({"stage": "search", "status": "started", "run_id": "run-2"}),
+        ]) + "\n", encoding="utf-8")
+        progress = self.log.Progress.resume(self.output)
+        self.assertEqual(progress.run_id, "run-2")
+        self.assertTrue(progress.stage_completed("prepare_model_analysis"))
+        self.assertFalse(progress.stage_completed("prepare_model_integration"))
+
+    def test_task_resume_flag_is_not_forwarded_to_adapter_inputs(self):
+        """The resume control belongs to the launcher, not the benchmark contract."""
+        task_module = _load("co_rsi_task", ROOT / "task.py")
+        model = self.output / "model"
+        source = self.output / "source"
+        model.mkdir()
+        source.mkdir()
+        task = task_module.OptimizationTask.parse([
+            "--model-dir", str(model), "--source-root", str(source), "--output", str(self.output / "run"),
+            "--gbs", "1", "--mbs", "1", "--seq", "1", "--time-budget-minutes", "1", "--resume",
+        ])
+        self.assertTrue(task.resume)
+        self.assertNotIn("resume", task.inputs)
 
     def test_goal_protocol_and_candidate_schema(self):
         """All roles render with the native Goal protocol and batch candidates are checked."""

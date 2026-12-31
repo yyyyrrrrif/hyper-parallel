@@ -192,6 +192,8 @@ Agent 按记录的 stage 区分本阶段历史与上游结论。上游记忆解�
 
 阶段使用长期经验后，应在短期阶段记忆中引用其稳定 ID 和版本，并说明是否采用、采用或放弃的原因、当前条件是否匹配，以及结果支持、限制还是反驳了该经验。`experience` 总结阶段可检索本轮所有阶段适用的长期经验，对照上游记忆中引用的 ID/version 汇总反馈。后续提炼将这些反馈与原始来源一起纳入证据。
 
+实验进程支持基于输出目录的断点续跑。启动时写入 `task.json` 记录不可变任务输入；使用 `--resume` 时校验模型、源码、约束和训练负载一致，读取 `progress.jsonl`，跳过已完成且必需产物仍存在的准备阶段，并保留 `source/`、会话归档、记忆批次和 Corsi `run/` 目录。阶段状态以最新终态为准，失败或中断阶段重新执行；不带 `--resume` 不得打开已有目录。Corsi Run 在框架提供 resume 参数时显式请求恢复，否则仍把原 `run/` 目录交给框架的持久化恢复逻辑。
+
 实现中，这些审计信息直接追加到每个会话的 `chat/<stage>/<session_id>/memory-context.json`：`long_term` 保留程序实际注入的条目，`long_term_usage` 逐条记录 `lesson_id`、`lesson_version`、`used`、`usage` 和 `impact`，`long_term_summary` 说明总体采用情况，`long_term_result_impact` 说明对阶段结果的影响，`stage_result` 记录程序观察到的阶段状态和评测引用。程序保存 `memory-context-input.json` 作为不可变的检索输入，只接受与该输入中 ID/version 对应的使用说明；未注入长期经验的 train、val、baseline 等阶段，在 `memory-context/<stage>/<evaluation_id>/memory-context.json` 生成同样结构的审计文件并明确记录未产生长期经验影响。
 
 被检索、注入或引用的次数不等于验证次数；同一实验的多条派生记录也不构成多个独立复现。首版条目均标为 `candidate`；独立来源数量按 experiment ID 去重展示，不自动等同于成功复现，是否支持结论仍需核对观察结果和正式证据。经验库展示证据数量时，应按独立实验来源计数，并可追溯每次复现条件。长期记忆同步或提炼失败只标记相应记录待重试，不改变实验成功、失败、晋级或正式评测结论。

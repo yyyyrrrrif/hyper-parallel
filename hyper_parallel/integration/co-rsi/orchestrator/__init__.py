@@ -16,6 +16,7 @@
 """串联精度准备、性能搜索和统一 Val 验收。"""
 
 import dataclasses
+import inspect
 import json
 import shutil
 import time
@@ -43,7 +44,7 @@ from prompts.adapter_protocol import AdapterHardware
 from prompts.checks import load_stage_experience
 from recipe import performance_recipe
 from task import OptimizationTask
-from util import json_object, passed
+from util import json_object, passed, write_readable_json
 
 from .runtime import VERIFIED, PerformanceRuntime
 
@@ -51,6 +52,8 @@ from .runtime import VERIFIED, PerformanceRuntime
 SINGLE_DEVICE = "prepare_single_device_check"
 DISTRIBUTED = "prepare_distributed_check"
 NORMAL_SEARCH_ENDINGS = {VERIFIED, "deadline", "attempt_limit"}
+TASK_MANIFEST = "task.json"
+IMMUTABLE_TASK_FIELDS = ("model_dir", "source_root", "constraints", "gbs", "mbs", "seq")
 
 
 class PerformanceEvaluator(Evaluator):
@@ -79,14 +82,19 @@ class Orchestrator(DefaultOrchestrator):
     """在精度准备和基线评测通过后执行串行搜索。"""
 
     def run_experiment(self, task: OptimizationTask) -> int:
-        """创建独立的实验目录，按同一时间预算完成准备和搜索。"""
+        """Create or resume an experiment directory and run preparation and search."""
         started = time.monotonic()
         try:
-            progress = Progress.create(task.output)
-        except FileExistsError:
-            print(f"请指定新的或空的实验目录：{task.output}", flush=True)
+            if task.resume:
+                self._validate_resume(task)
+                progress = Progress.resume(task.output)
+            else:
+                progress = Progress.create(task.output)
+                write_readable_json(task.output / TASK_MANIFEST, task.inputs)
+                ExperienceManager.initialize(task.output, task.inputs)
+        except (FileExistsError, FileNotFoundError, ValueError) as error:
+            print(str(error), flush=True)
             return 1
-        ExperienceManager.initialize(task.output, task.inputs)
         # 准备阶段只负责模型适配和精度，性能目标留给后续搜索。
         context = task.context
         context.pop("target_mfu_percent")
@@ -99,8 +107,8 @@ class Orchestrator(DefaultOrchestrator):
                 if remaining == 0:
                     raise TimeoutError("Time budget exhausted before search started")
                 recipe = performance_recipe(task, evaluation, remaining)
-                with create_run(recipe, run_dir=task.output / "run",
-                                cancelled=lambda: preparation.remaining() == 0) as run:
+                with self._create_run(recipe, task.output / "run", task.resume,
+                                      lambda: preparation.remaining() == 0) as run:
                     progress.run_id = run.run_id
                     ExperienceManager.bind_run_id(task.output, run.run_id)
                     return self._search(run, outcome)
@@ -109,6 +117,59 @@ class Orchestrator(DefaultOrchestrator):
             return 1
         finally:
             ExperienceManager(None, task.output).finalize_long_term(task.constraints)
+
+    @staticmethod
+    def _validate_resume(task: OptimizationTask) -> None:
+        """Validate that a resume request targets the same experiment inputs."""
+        manifest_path = task.output / TASK_MANIFEST
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except FileNotFoundError as error:
+            manifest = Orchestrator._task_from_progress(task.output)
+            if manifest is None:
+                raise ValueError(f"Cannot resume: missing {manifest_path}") from error
+            write_readable_json(manifest_path, manifest)
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Cannot read resume manifest {manifest_path}: {error}") from error
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Invalid resume manifest: {manifest_path}")
+        current = task.inputs
+        mismatches = {
+            field: (manifest.get(field), current.get(field))
+            for field in IMMUTABLE_TASK_FIELDS if manifest.get(field) != current.get(field)
+        }
+        if mismatches:
+            raise ValueError(f"Resume inputs differ from the original experiment: {mismatches}")
+
+    @staticmethod
+    def _task_from_progress(output: Path) -> dict | None:
+        """Recover the task manifest from pre-resume progress logs created by older versions."""
+        try:
+            lines = (output / "progress.jsonl").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(event, dict) and event.get("stage") == "task" and isinstance(event.get("task"), dict):
+                return event["task"]
+        return None
+
+    @staticmethod
+    def _create_run(recipe, run_dir: Path, resume: bool, cancelled: Callable[[], bool]):
+        """Open the persisted Corsi run, requesting resume when supported by the framework."""
+        kwargs = dict(run_dir=run_dir, cancelled=cancelled)
+        if resume:
+            try:
+                parameters = inspect.signature(create_run).parameters.values()
+                accepts_kwargs = any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters)
+                if accepts_kwargs or "resume" in inspect.signature(create_run).parameters:
+                    kwargs["resume"] = True
+            except (TypeError, ValueError):
+                pass
+        return create_run(recipe, **kwargs)
 
     @staticmethod
     def _search(run, outcome):
@@ -168,10 +229,14 @@ class Preparation:
 
     def prepare_evaluation_settings(self, source_root: Path) -> dict:
         """按 S0 至 S3 完成模型适配和精度验证，交付候选源码。"""
-        shutil.copytree(
-            source_root, self.progress.output / "source", symlinks=True,
-            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "hf_mfu_artifacts"),
-        )
+        source = self.progress.output / "source"
+        if not source.exists():
+            shutil.copytree(
+                source_root, source, symlinks=True,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "hf_mfu_artifacts"),
+            )
+        elif not source.is_dir():
+            raise ValueError(f"Resume source path is not a directory: {source}")
         status = "stopped"
         reason = "Preparation interrupted"
         started = time.monotonic()
@@ -214,6 +279,9 @@ class Preparation:
         """调用准备角色并记录结果，失败重试统一由 run_agent 负责。"""
         prompt = json.dumps(dict(task=self.task_context), ensure_ascii=False, indent=2)
         output = self.progress.output
+        if self.progress.stage_completed(name) and self._stage_artifacts_ready(name):
+            self.progress.write(name, "resumed", resumed=True)
+            return
         remaining = self.remaining()
         if remaining == 0:
             raise TimeoutError(f"Time budget exhausted during {name}")
@@ -243,6 +311,21 @@ class Preparation:
                 status=status, error=reason, started_at=result.get("started_at"),
                 duration_s=result.get("duration_s"), evidence={"artifacts": str(output / name)},
             ))
+
+    def _stage_artifacts_ready(self, name: str) -> bool:
+        """Require declared stage products before skipping a completed stage."""
+        products = {
+            "prepare_model_analysis": (
+                "prepare_model_analysis/migration.md", "prepare_model_analysis/parallel.json",
+                "prepare_model_analysis/hardware.json",
+            ),
+            "prepare_model_integration": (
+                "source/recipe.json", "source/adapter.py", "prepare_model_integration/layout.json",
+            ),
+            SINGLE_DEVICE: ("prepare_single_device_check/precision.json",),
+            DISTRIBUTED: ("prepare_distributed_check/replay.json",),
+        }.get(name, ())
+        return bool(products) and all((self.progress.output / path).is_file() for path in products)
 
 
 def load_record(directory: Path, name: str) -> dict:
