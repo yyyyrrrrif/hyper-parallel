@@ -240,22 +240,6 @@ class LongTermMemoryTest(unittest.TestCase):
             "path": "model.family", "expected": "smollm", "actual": "qwen",
         }])
 
-    def test_model_architecture_mismatch_is_kept_as_transferable(self):
-        lesson = _lesson("experiment-a", conditions={
-            "model.family": "llama", "model.architecture": "LlamaForCausalLM",
-        })
-        self.publish("experiment-a", lesson)
-
-        retrieved = self.store.retrieve("optimize", {"model": {
-            "family": "qwen3", "architecture": "Qwen3ForCausalLM",
-        }})
-
-        self.assertEqual(len(retrieved), 1)
-        self.assertEqual(retrieved[0]["condition_match"], "transferable")
-        self.assertEqual([item["path"] for item in retrieved[0]["condition_mismatches"]], [
-            "model.family", "model.architecture",
-        ])
-
     def test_model_family_difference_transfers_but_hardware_conflict_filters(self):
         lesson = _lesson("experiment-a", conditions={
             "model.family": "smollm", "environment.hardware.device": "H100",

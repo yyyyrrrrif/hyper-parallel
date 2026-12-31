@@ -75,7 +75,7 @@ CURATION_OPERATION_FIELDS = {
 # Hardware/software compatibility stays hard. Model architecture, aliases, and scale
 # are advisory so lessons can transfer across model families and sizes.
 TRANSFERABLE_CONDITION_PREFIXES = (
-    "model.family", "model.architecture", "model.name", "model.path", "model.parameter_scale",
+    "model.family", "model.name", "model.path", "model.parameter_scale",
     "model.parameter_count",
     "model.num_parameters", "model.num_layers", "model.hidden_size", "model.intermediate_size", "workload.",
 )
