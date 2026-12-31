@@ -343,6 +343,45 @@ class StageMemoryTest(unittest.TestCase):
         self.assertTrue(task.resume)
         self.assertNotIn("resume", task.inputs)
 
+    def test_task_allows_agent_selected_gbs_and_mbs(self):
+        """GBS and MBS may be omitted together while sequence length stays required."""
+        task_module = _load("co_rsi_task", ROOT / "task.py")
+        model = self.output / "model-auto"
+        source = self.output / "source-auto"
+        model.mkdir()
+        source.mkdir()
+        task = task_module.OptimizationTask.parse([
+            "--model-dir", str(model), "--source-root", str(source), "--output", str(self.output / "run-auto"),
+            "--time-budget-minutes", "1",
+        ])
+        self.assertIsNone(task.gbs)
+        self.assertIsNone(task.mbs)
+        self.assertIsNone(task.seq)
+
+    def test_task_rejects_only_one_agent_selected_batch_size(self):
+        """A partially specified batch size is ambiguous and must fail early."""
+        task_module = _load("co_rsi_task", ROOT / "task.py")
+        model = self.output / "model-partial"
+        source = self.output / "source-partial"
+        model.mkdir()
+        source.mkdir()
+        with self.assertRaises(SystemExit):
+            task_module.OptimizationTask.parse([
+                "--model-dir", str(model), "--source-root", str(source),
+                "--output", str(self.output / "run-partial"), "--gbs", "8", "--seq", "4096",
+                "--time-budget-minutes", "1",
+            ])
+
+    def test_parallel_config_requires_agent_batch_size_when_task_omits_it(self):
+        """The prepare artifact must contain the Agent's workload selection."""
+        content = json.dumps({"world_size": 8, "allocator_conf": "", "gbs": 32, "mbs": 4, "seq": 4096}).encode()
+        self.checks.parallel_config(content, self.output, {"task": {"gbs": None, "mbs": None, "seq": None}})
+        with self.assertRaises(ValueError):
+            self.checks.parallel_config(
+                json.dumps({"world_size": 8, "allocator_conf": "", "seq": 4096}).encode(),
+                self.output, {"task": {"gbs": None, "mbs": None, "seq": None}},
+            )
+
     def test_goal_protocol_and_candidate_schema(self):
         """All roles render with the native Goal protocol and batch candidates are checked."""
         for path in (ROOT / "prompts").glob("*.md"):

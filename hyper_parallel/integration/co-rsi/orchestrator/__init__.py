@@ -106,7 +106,10 @@ class Orchestrator(DefaultOrchestrator):
                 remaining = preparation.remaining()
                 if remaining == 0:
                     raise TimeoutError("Time budget exhausted before search started")
-                recipe = performance_recipe(task, evaluation, remaining)
+                run_task = replace(
+                    task, gbs=evaluation["gbs"], mbs=evaluation["mbs"], seq=evaluation["seq"],
+                )
+                recipe = performance_recipe(run_task, evaluation, remaining)
                 with self._create_run(recipe, task.output / "run", task.resume,
                                       lambda: preparation.remaining() == 0) as run:
                     progress.run_id = run.run_id
@@ -262,6 +265,19 @@ class Preparation:
         """正式评测沿用分布式对齐阶段的设备数和分配器配置。"""
         directory = self.progress.output / "prepare_model_analysis"
         parallel = load_record(directory, "parallel.json")
+        provided_gbs = self.task_context.get("gbs")
+        provided_mbs = self.task_context.get("mbs")
+        provided_seq = self.task_context.get("seq")
+        gbs = parallel.get("gbs", provided_gbs)
+        mbs = parallel.get("mbs", provided_mbs)
+        seq = parallel.get("seq", provided_seq)
+        if provided_gbs is not None or provided_mbs is not None:
+            gbs, mbs = provided_gbs, provided_mbs
+        if provided_seq is not None:
+            seq = provided_seq
+        if (type(gbs) is not int or type(mbs) is not int or type(seq) is not int
+                or gbs <= 0 or mbs <= 0 or seq <= 0 or gbs % mbs):
+            raise ValueError("prepare_model_analysis/parallel.json must provide valid gbs, mbs and seq")
         # 调研报告可包含额外证据，适配器请求只接收协议声明的字段。
         report = load_record(directory, "hardware.json")
         hardware = {item.name: report[item.name] for item in dataclasses.fields(AdapterHardware)}
@@ -270,10 +286,11 @@ class Preparation:
             dict(environment=dict(
                 hardware=hardware, world_size=parallel["world_size"],
                 allocator_conf=parallel.get("allocator_conf", ""),
-            )),
+            ), workload=dict(gbs=gbs, mbs=mbs, seq=seq)),
         )
         return dict(hardware=hardware,
-                    allocator_conf=parallel.get("allocator_conf", ""), world_size=parallel["world_size"])
+                    allocator_conf=parallel.get("allocator_conf", ""), world_size=parallel["world_size"],
+                    gbs=gbs, mbs=mbs, seq=seq)
 
     def _stage(self, name):
         """调用准备角色并记录结果，失败重试统一由 run_agent 负责。"""
@@ -296,7 +313,7 @@ class Preparation:
                     output, prompt, archive=archive, role=name, user_prompt=self.user_prompt, timeout=remaining,
                     variables={"experience": prompt_memories(
                         output, name, load_stage_experience(output, name), query=prompt,
-                    )},
+                    )}, check_context={"task": self.task_context},
                 )
                 status = "failed" if exit_code else "completed"
                 if exit_code:
@@ -325,7 +342,22 @@ class Preparation:
             SINGLE_DEVICE: ("prepare_single_device_check/precision.json",),
             DISTRIBUTED: ("prepare_distributed_check/replay.json",),
         }.get(name, ())
-        return bool(products) and all((self.progress.output / path).is_file() for path in products)
+        if not products or not all((self.progress.output / path).is_file() for path in products):
+            return False
+        if name == "prepare_model_analysis":
+            try:
+                parallel = load_record(self.progress.output / name, "parallel.json")
+                values = {field: parallel.get(field) for field in ("gbs", "mbs", "seq")}
+                for field in ("gbs", "mbs", "seq"):
+                    if self.task_context.get(field) is None and (
+                            type(values[field]) is not int or values[field] <= 0):
+                        return False
+                gbs, mbs = values["gbs"], values["mbs"]
+                return self.task_context.get("gbs") is not None or self.task_context.get("mbs") is not None \
+                    or gbs % mbs == 0
+            except (OSError, ValueError, TypeError):
+                return False
+        return True
 
 
 def load_record(directory: Path, name: str) -> dict:

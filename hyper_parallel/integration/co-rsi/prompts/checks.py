@@ -74,6 +74,15 @@ def parallel_config(content, workspace, context=None):
     require(isinstance(parallel.get("allocator_conf", ""), str), "Invalid allocator_conf")
     size = parallel.get("world_size")
     require(type(size) is int and size >= 1, "Invalid world_size")
+    task = context.get("task", {}) if isinstance(context, dict) else {}
+    for field in ("gbs", "mbs", "seq"):
+        if task.get(field) is None:
+            value = parallel.get(field)
+            require(type(value) is int and value > 0, f"Agent must provide valid {field} when it is omitted")
+    gbs, mbs = parallel.get("gbs"), parallel.get("mbs")
+    if task.get("gbs") is None and task.get("mbs") is None:
+        require(type(gbs) is int and type(mbs) is int and gbs % mbs == 0,
+                "Agent must provide gbs and mbs with mbs dividing gbs")
 
 
 def hardware_info(content, workspace, context=None):

@@ -14,9 +14,6 @@ experiment_args=(
     --model-dir "$model_dir"
     --source-root "$source_root"
     --output "$output_dir"
-    --gbs 36
-    --mbs 9
-    --seq 4096
     --target-mfu-percent 20
     --time-budget-minutes 300
     "$@"

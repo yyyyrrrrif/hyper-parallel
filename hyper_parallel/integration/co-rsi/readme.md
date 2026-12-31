@@ -28,7 +28,7 @@ python main.py \
   --time-budget-minutes 300
 ```
 
-gbs, mbs, seq 约束输入与流程，并且与mfu优化直接相关，不同的配置可能导致不同的mfu优化迭代路径
+gbs、mbs、seq 都可以省略，此时由 prepare Agent 根据模型、显存和并行布局选择并写入 `parallel.json`；gbs、mbs 仍需同时传入或同时省略。也可以传入部分或全部负载固定值，未传入的值由 Agent 选择；不同配置可能导致不同的 MFU 优化迭代路径。
 
 一般直接调用main脚本，传入相关参数即可启动
 

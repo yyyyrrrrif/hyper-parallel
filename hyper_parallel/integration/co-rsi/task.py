@@ -33,9 +33,9 @@ class OptimizationTask:
     source_root: Path
     constraints: str
     output: Path
-    gbs: int
-    mbs: int
-    seq: int
+    gbs: int | None
+    mbs: int | None
+    seq: int | None
     time_budget_minutes: float | None
     target_mfu_percent: float | None
     resume: bool = False
@@ -49,8 +49,9 @@ class OptimizationTask:
         constraints = parser.add_mutually_exclusive_group()
         constraints.add_argument("--constraints", default="")
         constraints.add_argument("--constraints-file", type=Path)
-        for name in ("gbs", "mbs", "seq"):
-            parser.add_argument(f"--{name}", type=int, required=True)
+        for name in ("gbs", "mbs"):
+            parser.add_argument(f"--{name}", type=int)
+        parser.add_argument("--seq", type=int)
         parser.add_argument("--time-budget-minutes", type=float)
         parser.add_argument("--target-mfu-percent", type=float)
         parser.add_argument("--resume", action="store_true",
@@ -70,7 +71,11 @@ class OptimizationTask:
             parser.error("Time budget must be a finite positive number of minutes")
         if not task.model_dir.is_dir() or not task.source_root.is_dir():
             parser.error("Model and source directories must exist")
-        if min(task.gbs, task.mbs, task.seq) <= 0 or task.gbs % task.mbs:
+        if task.seq is not None and task.seq <= 0:
+            parser.error("Invalid training dimensions")
+        if (task.gbs is None) != (task.mbs is None):
+            parser.error("Provide both --gbs and --mbs, or omit both for Agent selection")
+        if task.gbs is not None and (task.gbs <= 0 or task.mbs <= 0 or task.gbs % task.mbs):
             parser.error("Invalid training dimensions")
         if target is not None and not 0 < target <= 100:
             parser.error("Invalid MFU target")

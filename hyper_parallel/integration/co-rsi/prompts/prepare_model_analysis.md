@@ -19,7 +19,7 @@
   {
     "path": "prepare_model_analysis/parallel.json",
     "scope": "workspace",
-    "description": "记录推荐布局、实际设备数 world_size（正整数）和分配器配置 allocator_conf（字符串，默认填空字符串）。",
+    "description": "记录推荐布局、实际设备数 world_size（正整数）和分配器配置 allocator_conf（字符串，默认填空字符串）。任务中 gbs、mbs 或 seq 为 null 时，根据模型、显存、并行布局和已知负载选择对应值，并在此文件中写入正整数；gbs、mbs 必须同时选择且 mbs 整除 gbs。任务已提供的值必须沿用。",
     "checks": [
       "parallel_config"
     ]
