@@ -254,6 +254,34 @@ class LongTermMemoryTest(unittest.TestCase):
 
         self.assertEqual(different_hardware, [])
 
+    def test_model_structure_similarity_ranks_cross_family_lessons(self):
+        """A structurally similar cross-family lesson stays eligible and exposes its mismatches."""
+        lesson = _lesson("experiment-a", conditions={
+            "model.transfer_scope": "component_pattern",
+            "model.family": "smollm",
+            "model.structure.architecture_class": "causal_lm_decoder",
+            "model.structure.attention_type": "gqa",
+            "model.structure.hidden_size": 2048,
+            "model.structure.num_attention_heads": 16,
+        })
+        self.publish("experiment-a", lesson)
+
+        retrieved = self.store.retrieve("optimize", {"model": {
+            "family": "qwen3", "name": "Qwen3-8B", "structure": {
+                "architecture_class": "causal_lm_decoder", "attention_type": "gqa",
+                "hidden_size": 4096, "num_attention_heads": 32,
+            },
+        }})
+
+        self.assertEqual(len(retrieved), 1)
+        item = retrieved[0]
+        self.assertEqual(item["transfer_scope"], "component_pattern")
+        self.assertEqual(item["condition_match"], "transferable")
+        self.assertEqual(item["structure_similarity"], 0.833)
+        self.assertEqual(len(item["structure_matches"]), 2)
+        self.assertEqual(len(item["structure_mismatches"]), 2)
+        self.assertNotIn("model.transfer_scope", item["conditions"])
+
     def test_equivalent_hardware_device_spellings_match_via_structured_fingerprint(self):
         lesson = _lesson("experiment-a", conditions={
             "environment.hardware.device": "Ascend 910B4 (1 die/chip, 32 GiB HBM/die, 8 dies/node)",

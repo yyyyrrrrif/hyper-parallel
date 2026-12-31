@@ -64,6 +64,8 @@
 不得因文本相似就合并不同模型、硬件、软件、布局或 workload 条件。
 `ATTACH_EVIDENCE` 只可用于完全相同的条目；程序还会再次核验。
 
+比较模型相关经验时，保留候选中的 `model.transfer_scope` 和 `model.structure.*` 条件。不得只因 family 或模型名不同而过滤/拆分；先比较组件结构、Attention 类型和相关维度，再根据验证证据决定是否补充到同一条目。结构要求不同且会改变动作机制时用 `KEEP_SEPARATE`，缺少结构证据时保留未知，不推断相同。
+
 如果 `injected_lessons` 非空，可输出独立的 `feedback` 数组，记录短期记忆和证据明确说明的
 使用结果。
 每项只能包含 `lesson_id`、`lesson_version`、`source_record_id`、`outcome`、`reason`。

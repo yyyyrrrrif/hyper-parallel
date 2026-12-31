@@ -196,6 +196,8 @@ Agent 按记录的 stage 区分本阶段历史与上游结论。上游记忆解�
 
 任务可以省略 `gbs`、`mbs` 或 `seq`，此时 prepare Agent 根据模型、显存和并行布局选择合适的值，并将正整数写入 `prepare_model_analysis/parallel.json`；程序校验后把最终负载固定传给后续精度验证、Profile、Val 和性能搜索。`gbs`、`mbs` 必须同时提供或同时省略，避免半配置负载。
 
+跨模型迁移依据 `conditions.model.transfer_scope` 和 `conditions.model.structure.*` 表达。程序从模型 `config.json` 提取 model type、层宽/层数、Attention 头数与 MHA/GQA/MQA 类型、激活函数、专家数等显式字段；检索对结构要求计算可解释的相似度，数值维度按比例接近度打分，分类特征按相等匹配。结构差异只降低排序并出现在检索结果中，不硬过滤跨家族经验。迁移范围分为模型无关、组件模式、架构家族和特定模型；排序结合结构相似度和迁移范围与目标的匹配度。迁移范围用于提示 Agent 经验的依赖边界，不能替代当前源码和局部验证。旧知识条目没有迁移范围或结构要求时按 `unspecified` 兼容处理。
+
 实现中，这些审计信息直接追加到每个会话的 `chat/<stage>/<session_id>/memory-context.json`：`long_term` 保留程序实际注入的条目，`long_term_usage` 逐条记录 `lesson_id`、`lesson_version`、`used`、`usage` 和 `impact`，`long_term_summary` 说明总体采用情况，`long_term_result_impact` 说明对阶段结果的影响，`stage_result` 记录程序观察到的阶段状态和评测引用。程序保存 `memory-context-input.json` 作为不可变的检索输入，只接受与该输入中 ID/version 对应的使用说明；未注入长期经验的 train、val、baseline 等阶段，在 `memory-context/<stage>/<evaluation_id>/memory-context.json` 生成同样结构的审计文件并明确记录未产生长期经验影响。
 
 被检索、注入或引用的次数不等于验证次数；同一实验的多条派生记录也不构成多个独立复现。首版条目均标为 `candidate`；独立来源数量按 experiment ID 去重展示，不自动等同于成功复现，是否支持结论仍需核对观察结果和正式证据。经验库展示证据数量时，应按独立实验来源计数，并可追溯每次复现条件。长期记忆同步或提炼失败只标记相应记录待重试，不改变实验成功、失败、晋级或正式评测结论。

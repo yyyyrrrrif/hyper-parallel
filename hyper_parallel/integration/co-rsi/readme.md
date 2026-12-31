@@ -78,7 +78,7 @@ prepare s3中按照adapter协议生成满足特定输入进行不同功能的验
 
 准备阶段之间读取正式产物；搜索阶段加载已完成的 prepare、repair 和所有历史 attempt。批次抽取状态及冻结输入保存在 `memory-batches/`，抽取会话归档在 `chat/memory_<type>/<session_id>/`。Agent 交付候选 `outputs/memory.json`，程序校验后原子追加；失败不影响业务结果，恢复时可调用 `ExperienceManager.retry_pending()` 补做。旧 stage 和旧 attempt 数组保持兼容来源，不伪造整体总结。
 
-设置 `CO_RSI_MEMORY_DIR` 后继续增量归档和实验结束时的长期提炼。短期经验先由 `long_term_experience` 提炼为候选，再由 Curator 对照已有条目整理后写入单文件 `knowledge.json`；条目使用两级有限分类，并保留完整版本、实验来源和使用反馈。旧 per-lesson 目录会在首次读取/写入时导入，导入后不再双写。长期经验按当前执行 stage、条件和问题检索。详见 [记忆设计方案](experience-memory-design.md)。
+设置 `CO_RSI_MEMORY_DIR` 后继续增量归档和实验结束时的长期提炼。短期经验先由 `long_term_experience` 提炼为候选，再由 Curator 对照已有条目整理后写入单文件 `knowledge.json`；条目使用两级有限分类，并保留完整版本、实验来源和使用反馈。旧 per-lesson 目录会在首次读取/写入时导入，导入后不再双写。长期经验按当前执行 stage、条件、问题、模型结构相似度和迁移范围排序；结构差异只降级，不硬过滤。详见 [记忆设计方案](experience-memory-design.md)。
 
 ## 输出目录结构
 

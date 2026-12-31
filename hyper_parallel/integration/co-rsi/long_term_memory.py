@@ -76,9 +76,10 @@ CURATION_OPERATION_FIELDS = {
 # are advisory so lessons can transfer across model families and sizes.
 TRANSFERABLE_CONDITION_PREFIXES = (
     "model.family", "model.name", "model.path", "model.parameter_scale",
-    "model.parameter_count",
+    "model.parameter_count", "model.structure.",
     "model.num_parameters", "model.num_layers", "model.hidden_size", "model.intermediate_size", "workload.",
 )
+TRANSFER_SCOPES = {"model_agnostic", "component_pattern", "architecture_family", "model_specific"}
 MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
 MAX_EVIDENCE_TOTAL_BYTES = 40 * 1024 * 1024
 MAX_RETRIEVAL_ITEMS = 8
@@ -388,6 +389,8 @@ def _condition_match(conditions: dict, context: dict) -> dict:
     mismatches = []
     unverified = []
     for key, expected in _flatten(conditions).items():
+        if key == "model.transfer_scope":
+            continue
         actual = _condition_value(context, key)
         if not _known(expected) or not _known(actual):
             unverified.append(key)
@@ -409,6 +412,63 @@ def _condition_match(conditions: dict, context: dict) -> dict:
         "compatible": True, "status": status, "hard_matched": hard_matched,
         "transferable_matched": transferable_matched, "mismatches": mismatches, "unverified": unverified,
     }
+
+
+def _structure_similarity(conditions: dict, context: dict) -> dict:
+    """Score declared model-structure requirements without treating differences as conflicts."""
+    requirements = {
+        key: value for key, value in _flatten(conditions).items() if key.startswith("model.structure.")
+    }
+    if not requirements:
+        return {"score": 0.0, "matched": [], "mismatches": [], "unverified": []}
+    context = _context_with_fingerprint(context)
+    matched = []
+    mismatches = []
+    unverified = []
+    scores = []
+    for path, expected in requirements.items():
+        actual = _condition_value(context, path)
+        if not _known(expected) or not _known(actual):
+            unverified.append(path)
+            continue
+        similarity = 1.0 if _canonical(actual) == _canonical(expected) else 0.0
+        if similarity == 0 and type(expected) in (int, float) and type(actual) in (int, float) \
+                and expected > 0 and actual > 0:
+            similarity = max(0.0, 1.0 - abs(math.log2(actual / expected)) / 3.0)
+        entry = {"path": path, "expected": expected, "actual": actual, "similarity": round(similarity, 3)}
+        scores.append(similarity)
+        if similarity == 1.0:
+            matched.append(entry)
+        else:
+            mismatches.append(entry)
+    score = sum(scores) / len(requirements)
+    return {"score": round(score, 3), "matched": matched, "mismatches": mismatches, "unverified": unverified}
+
+
+def _transfer_scope(conditions: dict) -> str:
+    """Read the optional transfer scope stored alongside lesson conditions."""
+    scope = _flatten(conditions).get("model.transfer_scope", "unspecified")
+    if not isinstance(scope, str) or scope not in TRANSFER_SCOPES | {"unspecified"}:
+        raise ValueError(f"Unsupported model transfer scope: {scope}")
+    return scope
+
+
+def _transfer_scope_score(scope: str, conditions: dict, context: dict, structure_score: float) -> float:
+    """Rank an experience by how well its declared transfer boundary fits the target."""
+    if scope == "model_agnostic":
+        return 1.0
+    if scope == "component_pattern":
+        return structure_score if any(key.startswith("model.structure.")
+                                      for key in _flatten(conditions) if key != "model.transfer_scope") else 0.5
+    if scope == "architecture_family":
+        expected = _flatten(conditions).get("model.family")
+        actual = _condition_value(_context_with_fingerprint(context), "model.family")
+        return 1.0 if _known(expected) and _canonical(expected) == _canonical(actual) else 0.25
+    if scope == "model_specific":
+        expected = _flatten(conditions).get("model.name")
+        actual = _condition_value(_context_with_fingerprint(context), "model.name")
+        return 1.0 if _known(expected) and _canonical(expected) == _canonical(actual) else 0.0
+    return 0.5
 
 
 def _flatten(value: object, prefix: str = "") -> dict[str, object]:
@@ -795,13 +855,19 @@ class LongTermMemory:
             raise ValueError("Lesson applicable_stages contains duplicates")
         if not isinstance(lesson["conditions"], dict):
             raise ValueError("Lesson conditions must be an object")
+        scope = _flatten(lesson["conditions"]).get("model.transfer_scope", "unspecified")
+        if not isinstance(scope, str) or scope not in TRANSFER_SCOPES | {"unspecified"}:
+            raise ValueError(f"Unsupported model transfer scope: {scope}")
         source_ids = lesson["source_record_ids"]
         if (not isinstance(source_ids, list) or not source_ids
                 or any(not isinstance(source_id, str) or not source_id.strip() for source_id in source_ids)):
             raise ValueError("Lesson source_record_ids must be non-empty")
         if len(source_ids) != len(set(source_ids)):
             raise ValueError("Lesson source_record_ids contains duplicates")
-        normalized = dict(lesson, conditions=_fingerprint_conditions(lesson["conditions"]))
+        normalized_conditions = _fingerprint_conditions(lesson["conditions"])
+        if "model.transfer_scope" not in _flatten(normalized_conditions):
+            normalized_conditions["model.transfer_scope"] = "unspecified"
+        normalized = dict(lesson, conditions=normalized_conditions)
         _canonical(normalized)
         return {field: normalized[field] for field in LESSON_FIELDS} | {"source_record_ids": source_ids}
 
@@ -1392,12 +1458,17 @@ class LongTermMemory:
             if source_batches and not available_batches:
                 continue
             conditions = _fingerprint_conditions(lesson.get("conditions", {}))
+            transfer_scope = _transfer_scope(conditions)
             condition_match = _condition_match(conditions, context)
             if not condition_match["compatible"]:
                 continue
+            structure = _structure_similarity(conditions, context)
+            scope_score = _transfer_scope_score(transfer_scope, conditions, context, structure["score"])
+            conditions = {key: value for key, value in conditions.items() if key != "model.transfer_scope"}
             body = " ".join(str(lesson.get(key, "")) for key in ("problem", "action", "mechanism", "observations"))
             overlap = len(terms & _query_terms(body))
-            score = (condition_match["hard_matched"], -len(condition_match["mismatches"]),
+            score = (condition_match["hard_matched"], structure["score"], scope_score,
+                     -len(condition_match["mismatches"]),
                      condition_match["transferable_matched"], -len(condition_match["unverified"]), overlap,
                      lesson.get("independent_experiment_count", 0),
                      len(lesson.get("source_record_ids", ())))
@@ -1409,6 +1480,12 @@ class LongTermMemory:
                 "condition_match": condition_match["status"],
                 "condition_mismatches": condition_match["mismatches"],
                 "unverified_conditions": condition_match["unverified"],
+                "transfer_scope": transfer_scope,
+                "transfer_scope_score": round(scope_score, 3),
+                "structure_similarity": structure["score"],
+                "structure_matches": structure["matched"],
+                "structure_mismatches": structure["mismatches"],
+                "unverified_structure": structure["unverified"],
                 "action": lesson["action"], "mechanism": lesson["mechanism"],
                 "observations": lesson["observations"], "limitations": lesson["limitations"],
                 "sources": lesson.get("source_record_ids", []),

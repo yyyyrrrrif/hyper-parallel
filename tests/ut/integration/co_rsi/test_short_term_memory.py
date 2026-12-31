@@ -502,7 +502,9 @@ class StageMemoryTest(unittest.TestCase):
         model_dir = self.output / "SmolLM2-1.7B"
         model_dir.mkdir()
         (model_dir / "config.json").write_text(json.dumps({
-            "model_type": "smollm", "architectures": ["SmolLM2ForCausalLM"],
+            "model_type": "smollm", "architectures": ["SmolLM2ForCausalLM"], "hidden_size": 2048,
+            "intermediate_size": 8192, "num_hidden_layers": 24, "num_attention_heads": 16,
+            "num_key_value_heads": 4, "hidden_act": "silu",
         }), encoding="utf-8")
         experiment_output = self.output / "run-output"
         experiment_output.mkdir()
@@ -513,6 +515,8 @@ class StageMemoryTest(unittest.TestCase):
         self.assertEqual(context["model"]["family"], "smollm")
         self.assertEqual(context["model"]["architecture"], "SmolLM2ForCausalLM")
         self.assertEqual(context["model"]["parameter_scale"], {"label": "1.7B", "parameters": 1700000000})
+        self.assertEqual(context["model"]["structure"]["attention_type"], "gqa")
+        self.assertEqual(context["model"]["structure"]["hidden_size"], 2048)
 
 
 if __name__ == "__main__":

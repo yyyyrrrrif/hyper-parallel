@@ -48,6 +48,29 @@ def _model_parameter_scale(model_name: str) -> dict | None:
     return {"label": f"{match.group(1)}{unit}", "parameters": int(parameters)}
 
 
+def _model_structure(config: dict, architecture: str | None) -> dict:
+    """Extract comparable model structure fields directly present in HF config.json."""
+    structure = {}
+    for field in (
+        "model_type", "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
+        "num_key_value_heads", "hidden_act", "tie_word_embeddings", "num_experts", "num_local_experts",
+    ):
+        value = config.get(field)
+        if type(value) in (str, int, float, bool):
+            structure[field] = value
+    if architecture and architecture.endswith("ForCausalLM"):
+        structure["architecture_class"] = "causal_lm_decoder"
+    elif config.get("is_encoder_decoder") is True:
+        structure["architecture_class"] = "encoder_decoder"
+    elif config.get("is_decoder") is True:
+        structure["architecture_class"] = "decoder"
+    heads = config.get("num_attention_heads")
+    kv_heads = config.get("num_key_value_heads")
+    if type(heads) is int and type(kv_heads) is int and heads > 0 and kv_heads > 0:
+        structure["attention_type"] = "mha" if heads == kv_heads else ("mqa" if kv_heads == 1 else "gqa")
+    return structure
+
+
 @dataclass(frozen=True)
 class ExperienceInput:
     """以一次尝试为边界，关联运行状态和证据，不复制日志或 Profile。"""
@@ -101,6 +124,7 @@ class ExperienceManager:
                     architecture=architectures[0] if isinstance(architectures, list) and architectures else None,
                     parameter_scale=_model_parameter_scale(model_name),
                 )
+                model["structure"] = _model_structure(config, model.get("architecture"))
             except (OSError, json.JSONDecodeError):
                 model["config"] = "unavailable"
         if not model.get("family"):
